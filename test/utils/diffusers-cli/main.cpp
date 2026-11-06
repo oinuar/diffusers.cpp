@@ -38,8 +38,8 @@ public:
             auto elementwise_affine = args_.get_optional<bool>("--elementwise_affine").value_or(true);
             auto eps = args_.get_optional<float>("--eps").value_or(1e-5f);
             auto bias = args_.get_optional<bool>("--bias").value_or(true);
-            auto hidden_states = args_.get_one<Tensor>("--hidden_states", {computation.desc()->context()});
-            auto conditioning_embedding = args_.get_one<Tensor>("--conditioning_embedding", {computation.desc()->context()});
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+            auto conditioning_embedding = args_.get_one<Computation<Tensor>>("--conditioning_embedding", {computation});
 
             AdaLayerNormContinuous<> model(embedding_dim, conditioning_embedding_dim, elementwise_affine, eps, bias);
 
@@ -49,7 +49,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, hidden_states, conditioning_embedding);
+                return model.forward(scope, *hidden_states, *conditioning_embedding);
             });
 
             return Computation<Tensor>::all(result);
@@ -60,8 +60,8 @@ public:
 
             auto f_channels = args_.get_one<int64_t>("--f_channels");
             auto zq_channels = args_.get_one<int64_t>("--zq_channels");
-            auto f = args_.get_one<Tensor>("--f", {computation.desc()->context()});
-            auto zq = args_.get_one<Tensor>("--zq", {computation.desc()->context()});
+            auto f = args_.get_one<Computation<Tensor>>("--f", {computation});
+            auto zq = args_.get_one<Computation<Tensor>>("--zq", {computation});
 
             SpatialNorm model(f_channels, zq_channels);
 
@@ -71,7 +71,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, f, zq);
+                return model.forward(scope, *f, *zq);
             });
 
             return Computation<Tensor>::all(result);
@@ -84,7 +84,7 @@ public:
             auto use_conv = args_.get_optional<bool>("--use_conv").value_or(false);
             auto out_channels = args_.get_optional<int64_t>("--out_channels");
             auto use_conv_transpose = args_.get_optional<bool>("--use_conv_transpose").value_or(false);
-            auto hidden_states = args_.get_one<Tensor>("--hidden_states", {computation.desc()->context()});
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
 
             Upsample2D model(channels, use_conv, out_channels, use_conv_transpose);
 
@@ -94,7 +94,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, hidden_states);
+                return model.forward(scope, *hidden_states);
             });
 
             return Computation<Tensor>::all(result);
@@ -107,7 +107,7 @@ public:
             auto use_conv = args_.get_optional<bool>("--use_conv").value_or(false);
             auto out_channels = args_.get_optional<int64_t>("--out_channels");
             auto padding = args_.get_optional<int64_t>("--padding").value_or(1);
-            auto hidden_states = args_.get_one<Tensor>("--hidden_states", {computation.desc()->context()});
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
 
             Downsample2D model(channels, use_conv, out_channels, padding);
 
@@ -117,7 +117,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, hidden_states);
+                return model.forward(scope, *hidden_states);
             });
 
             return Computation<Tensor>::all(result);
@@ -138,8 +138,8 @@ public:
             auto use_in_shortcut = args_.get_optional<bool>("--use_in_shortcut");
             auto conv_shortcut_bias = args_.get_optional<bool>("--conv_shortcut_bias").value_or(true);
             auto conv_2d_out_channels = args_.get_optional<int64_t>("--conv_2d_out_channels");
-            auto hidden_states = args_.get_one<Tensor>("--hidden_states", {computation.desc()->context()});
-            auto temb = args_.get_optional<Tensor>("--temb", {computation.desc()->context()});
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+            auto temb = args_.get_optional<Computation<Tensor>>("--temb", {computation});
 
             ResnetBlock2D<SiLU> model(
                 in_channels,
@@ -167,7 +167,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, hidden_states, temb);
+                return model.forward(scope, *hidden_states, temb ? std::make_optional(**temb) : std::nullopt);
             });
 
             return Computation<Tensor>::all(result);
@@ -183,8 +183,8 @@ public:
             auto layers_per_block = args_.get_optional<int>("--layers_per_block").value_or(2);
             auto norm_num_groups = args_.get_optional<int>("--norm_num_groups").value_or(32);
             auto mid_block_add_attention = args_.get_optional<bool>("--mid_block_add_attention").value_or(true);
-            auto sample = args_.get_one<Tensor>("--sample", {computation.desc()->context()});
-            auto latent_embeds = args_.get_optional<Tensor>("--latent_embeds", {computation.desc()->context()});
+            auto sample = args_.get_one<Computation<Tensor>>("--sample", {computation});
+            auto latent_embeds = args_.get_optional<Computation<Tensor>>("--latent_embeds", {computation});
 
             Decoder model(
                 in_channels,
@@ -201,7 +201,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, sample, latent_embeds);
+                return model.forward(scope, *sample, latent_embeds ? std::make_optional(**latent_embeds) : std::nullopt);
             });
 
             return Computation<Tensor>::all(result);
@@ -217,7 +217,7 @@ public:
             auto norm_num_groups = args_.get_optional<int>("--norm_num_groups").value_or(32);
             auto double_z = args_.get_optional<bool>("--double_z").value_or(true);
             auto mid_block_add_attention = args_.get_optional<bool>("--mid_block_add_attention").value_or(true);
-            auto sample = args_.get_one<Tensor>("--sample", {computation.desc()->context()});
+            auto sample = args_.get_one<Computation<Tensor>>("--sample", {computation});
 
             Encoder model(
                 in_channels,
@@ -235,15 +235,13 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, sample);
+                return model.forward(scope, *sample);
             });
 
             return Computation<Tensor>::all(result);
         }
 
-        if (args_.get(0) == "AutoencoderKLFlux2" ||
-            args_.get(0) == "AutoencoderKLFlux2_encode_tiled" ||
-            args_.get(0) == "AutoencoderKLFlux2_decode_tiled") {
+        if (args_.get(0) == "AutoencoderKLFlux2") {
             Computation<void> computation({&context});
 
             AutoencoderKLFlux2::Config config;
@@ -265,9 +263,8 @@ public:
                 args_.get_optional<int64_t>("--patch_size-0").value_or(std::get<0>(config.patch_size)),
                 args_.get_optional<int64_t>("--patch_size-1").value_or(std::get<1>(config.patch_size))
             );
-            auto sample = args_.get_one<Tensor>("--sample", {computation.desc()->context()});
+            auto sample = args_.get_one<Computation<Tensor>>("--sample", {computation});
             auto sample_posterior = args_.get_optional<bool>("--sample_posterior").value_or(false);
-            auto tile_size = args_.get_optional<int64_t>("--tile_size");
 
             if (!block_out_channels.empty())
                 config.block_out_channels = block_out_channels;
@@ -279,18 +276,9 @@ public:
             model.accept(visitor);
             visitor.rethrow();
 
-            Computation<Tensor> result;
-
-            if (args_.get(0) == "AutoencoderKLFlux2_encode_tiled")
-                result = Computation<Tensor>::unit("VAE encode", model.encode_tiled(Computation<Tensor>(sample, computation.desc()), *tile_size, *tile_size));
-
-            else if (args_.get(0) == "AutoencoderKLFlux2_decode_tiled")
-                result = Computation<Tensor>::unit("VAE decode", model.decode_tiled(Computation<Tensor>(sample, computation.desc()), *tile_size, *tile_size));
-
-            else
-                result = computation.scope([&](Scope scope) -> Tensor {
-                    return model.forward(scope, sample, sample_posterior);
-                });
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *sample, sample_posterior);
+            });
 
             return Computation<Tensor>::all(result);
         }
@@ -303,8 +291,8 @@ public:
             auto out_dim = args_.get_optional<int64_t>("--out_dim");
             auto cond_proj_dim = args_.get_optional<int64_t>("--cond_proj_dim");
             auto sample_proj_bias = args_.get_optional<bool>("--sample_proj_bias").value_or(true);
-            auto sample = args_.get_one<Tensor>("--sample", {computation.desc()->context()});
-            auto condition = args_.get_optional<Tensor>("--condition", {computation.desc()->context()});
+            auto sample = args_.get_one<Computation<Tensor>>("--sample", {computation});
+            auto condition = args_.get_optional<Computation<Tensor>>("--condition", {computation});
 
             TimestepEmbedding<> model(in_channels, time_embed_dim, out_dim, cond_proj_dim, sample_proj_bias);
 
@@ -314,7 +302,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, sample, condition);
+                return model.forward(scope, *sample, condition ? std::make_optional(**condition) : std::nullopt);
             });
 
             return Computation<Tensor>::all(result);
@@ -327,7 +315,7 @@ public:
             auto flip_sin_to_cos = args_.get_one<bool>("--flip_sin_to_cos");
             auto downscale_freq_shift = args_.get_one<float>("--downscale_freq_shift");
             auto scale = args_.get_optional<float>("--scale").value_or(1.0);
-            auto timesteps = args_.get_one<Tensor>("--timesteps", {computation.desc()->context()});
+            auto timesteps = args_.get_one<Computation<Tensor>>("--timesteps", {computation});
 
             Timesteps model(num_channels, flip_sin_to_cos, downscale_freq_shift, scale);
 
@@ -337,7 +325,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, timesteps);
+                return model.forward(scope, *timesteps);
             });
 
             return Computation<Tensor>::all(result);
@@ -356,7 +344,7 @@ public:
             auto eps = args_.get_optional<float>("--eps").value_or(1e-6);
             auto rescale_output_factor = args_.get_optional<float>("--rescale_output_factor").value_or(1.0f);
             auto upcast_softmax = args_.get_optional<bool>("--upcast_softmax").value_or(false);
-            auto hidden_states = args_.get_one<Tensor>("--hidden_states", {computation.desc()->context()});
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
 
             Attention<ScaledDotProductAttention<FlashAttentionOp>> model(
                 query_dim,
@@ -377,7 +365,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, hidden_states);
+                return model.forward(scope, *hidden_states);
             });
 
             return Computation<Tensor>::all(result);
@@ -395,8 +383,8 @@ public:
             auto attention_head_dim = args_.get_optional<int64_t>("--attention_head_dim").value_or(1);
             auto resnet_groups = args_.get_optional<int64_t>("--resnet_groups").value_or(32);
             auto add_attention = args_.get_optional<bool>("--add_attention").value_or(true);
-            auto sample = args_.get_one<Tensor>("--sample", {computation.desc()->context()});
-            auto temb = args_.get_optional<Tensor>("--temb", {computation.desc()->context()});
+            auto sample = args_.get_one<Computation<Tensor>>("--sample", {computation});
+            auto temb = args_.get_optional<Computation<Tensor>>("--temb", {computation});
 
             UNetMidBlock2D model(
                 in_channels,
@@ -418,7 +406,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, sample, temb);
+                return model.forward(scope, *sample, temb ? std::make_optional(**temb) : std::nullopt);
             });
 
             return Computation<Tensor>::all(result);
@@ -434,7 +422,7 @@ public:
             auto output_scale_factor = args_.get_optional<float>("--output_scale_factor").value_or(1.0f);
             auto add_downsample = args_.get_optional<bool>("--add_downsample").value_or(true);
             auto downsample_padding = args_.get_optional<int64_t>("--downsample_padding").value_or(1);
-            auto hidden_states = args_.get_one<Tensor>("--hidden_states", {computation.desc()->context()});
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
 
             DownEncoderBlock2D model(
                 in_channels,
@@ -455,7 +443,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, hidden_states);
+                return model.forward(scope, *hidden_states);
             });
 
             return Computation<Tensor>::all(result);
@@ -471,8 +459,8 @@ public:
             auto output_scale_factor = args_.get_optional<float>("--output_scale_factor").value_or(1.0f);
             auto add_upsample = args_.get_optional<bool>("--add_upsample").value_or(true);
             auto temb_channels = args_.get_optional<int64_t>("--temb_channels");
-            auto hidden_states = args_.get_one<Tensor>("--hidden_states", {computation.desc()->context()});
-            auto temb = args_.get_optional<Tensor>("--temb", {computation.desc()->context()});
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+            auto temb = args_.get_optional<Computation<Tensor>>("--temb", {computation});
 
             UpDecoderBlock2D model(
                 in_channels,
@@ -494,7 +482,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, hidden_states, temb);
+                return model.forward(scope, *hidden_states, temb ? std::make_optional(**temb) : std::nullopt);
             });
 
             return Computation<Tensor>::all(result);
@@ -525,8 +513,8 @@ public:
             Computation<void> computation({&context});
 
             auto index = args_.get_one<int>("--index");
-            auto model_output = args_.get_one<Tensor>("--model_output", {computation.desc()->context()});
-            auto sample = args_.get_one<Tensor>("--sample", {computation.desc()->context()});
+            auto model_output = args_.get_one<Computation<Tensor>>("--model_output", {computation});
+            auto sample = args_.get_one<Computation<Tensor>>("--sample", {computation});
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
                 auto dt = scope.context().value<float>(
@@ -534,7 +522,7 @@ public:
                     [dt = schedule[index].dt](std::mt19937&) { return std::vector<float>{dt}; }
                 );
 
-                auto next_sample = flow_match_scheduler.integrate(scope, model_output, sample, dt);
+                auto next_sample = flow_match_scheduler.integrate(scope, *model_output, *sample, dt);
 
                 return next_sample;
             });
@@ -543,15 +531,6 @@ public:
         }
 
         throw std::runtime_error("Uknown command: " + args_.get(0));
-    }
-
-    virtual size_t get_graph_size() const {
-        // The tiled VAE commands run the full VAE once per tile.
-        if (args_.get(0) == "AutoencoderKLFlux2_encode_tiled" ||
-            args_.get(0) == "AutoencoderKLFlux2_decode_tiled")
-            return 16384;
-
-        return TestCLI::get_graph_size();
     }
 };
 

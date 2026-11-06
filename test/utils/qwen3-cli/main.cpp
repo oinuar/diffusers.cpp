@@ -22,7 +22,7 @@ public:
             Computation<void> computation({&context});
 
             auto hidden_size = args_.get_one<int64_t>("--hidden_size");
-            auto hidden_states = args_.get_one<Tensor>("--hidden_states", {computation.desc()->context()});
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
 
             Qwen3RMSNorm model(hidden_size);
 
@@ -32,7 +32,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, hidden_states);
+                return model.forward(scope, *hidden_states);
             });
 
             return Computation<Tensor>::all(result);
@@ -45,7 +45,7 @@ public:
             config.hidden_size = args_.get_optional<int64_t>("--hidden_size").value_or(config.hidden_size);
             config.intermediate_size = args_.get_optional<int64_t>("--intermediate_size").value_or(config.intermediate_size);
 
-            auto hidden_states = args_.get_one<Tensor>("--hidden_states", {computation.desc()->context()});
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
 
             Qwen3MLP model(config);
 
@@ -55,7 +55,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, hidden_states);
+                return model.forward(scope, *hidden_states);
             });
 
             return Computation<Tensor>::all(result);
@@ -68,13 +68,13 @@ public:
             config.head_dim = args_.get_optional<int64_t>("--head_dim").value_or(config.head_dim);
             config.rope_theta = args_.get_optional<int64_t>("--rope_theta").value_or(config.rope_theta);
 
-            auto x = args_.get_one<Tensor>("--x", {computation.desc()->context()});
-            auto position_ids = args_.get_one<Tensor>("--position_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
+            auto position_ids = args_.get_one<Computation<Tensor>>("--position_ids", {computation, Tensor::DType<int32_t>::value});
 
             Qwen3RotaryEmbedding model(config);
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, x, position_ids);
+                return model.forward(scope, *x, *position_ids);
             });
 
             return Computation<Tensor>::all(result);
@@ -89,10 +89,10 @@ public:
             config.num_attention_heads = args_.get_optional<int64_t>("--num_attention_heads").value_or(config.num_attention_heads);
             config.num_key_value_heads = args_.get_optional<int64_t>("--num_key_value_heads").value_or(config.num_key_value_heads);
 
-            auto position_ids = args_.get_one<Tensor>("--position_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
-            auto hidden_states = args_.get_one<Tensor>("--hidden_states", {computation.desc()->context()});
-            auto attention_mask = args_.get_optional<Tensor>("--attention_mask", {computation.desc()->context()});
-            auto past_key_values = args_.get_optional<Tensor>("--past_key_values", {computation.desc()->context()});
+            auto position_ids = args_.get_one<Computation<Tensor>>("--position_ids", {computation, Tensor::DType<int32_t>::value});
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+            auto attention_mask = args_.get_optional<Computation<Tensor>>("--attention_mask", {computation});
+            auto past_key_values = args_.get_optional<Computation<Tensor>>("--past_key_values", {computation});
             auto layer_idx = args_.get_one<int>("--layer_idx");
 
             Qwen3Attention<ScaledDotProductAttention<FlashAttentionOp>> model(config, layer_idx);
@@ -104,7 +104,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, rotary_emb, hidden_states, position_ids, attention_mask, past_key_values);
+                return model.forward(scope, rotary_emb, *hidden_states, *position_ids, attention_mask ? std::make_optional(**attention_mask) : std::nullopt, past_key_values ? std::make_optional(**past_key_values) : std::nullopt);
             });
 
             return Computation<Tensor>::all(result);
@@ -121,8 +121,8 @@ public:
             config.max_position_embeddings = args_.get_optional<int64_t>("--num_key_value_heads").value_or(config.max_position_embeddings);
 
             auto layer_idx = args_.get_one<int>("--layer_idx");
-            auto hidden_states = args_.get_one<Tensor>("--hidden_states", {computation.desc()->context()});
-            auto position_ids = args_.get_one<Tensor>("--position_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+            auto position_ids = args_.get_one<Computation<Tensor>>("--position_ids", {computation, Tensor::DType<int32_t>::value});
 
             Qwen3DecoderLayer model(config, layer_idx);
             Qwen3RotaryEmbedding rotary_emb(config);
@@ -133,7 +133,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, rotary_emb, hidden_states, position_ids);
+                return model.forward(scope, rotary_emb, *hidden_states, *position_ids);
             });
 
             return Computation<Tensor>::all(result);
@@ -155,12 +155,12 @@ public:
             config.pad_token_id = args_.get_optional<int64_t>("--pad_token_id");
             config.head_dim = args_.get_optional<int64_t>("--head_dim").value_or(config.head_dim);
 
-            auto input_ids = args_.get_optional<Tensor>("--input_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
-            auto input_embeds = args_.get_optional<Tensor>("--input_embeds", {computation.desc()->context()});
-            auto attention_mask = args_.get_optional<Tensor>("--attention_mask", {computation.desc()->context()});
-            auto position_ids = args_.get_optional<Tensor>("--position_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
-            auto past_key_values = args_.get_optional<Tensor>("--past_key_values", {computation.desc()->context()});
-            auto use_cache = args_.get_optional<bool>("--past_key_values");
+            auto input_ids = args_.get_optional<Computation<Tensor>>("--input_ids", {computation, Tensor::DType<int32_t>::value});
+            auto input_embeds = args_.get_optional<Computation<Tensor>>("--input_embeds", {computation});
+            auto attention_mask = args_.get_optional<Computation<Tensor>>("--attention_mask", {computation});
+            auto position_ids = args_.get_optional<Computation<Tensor>>("--position_ids", {computation, Tensor::DType<int32_t>::value});
+            auto past_key_values = args_.get_optional<Computation<Tensor>>("--past_key_values", {computation});
+            auto use_cache = args_.get_optional<bool>("--past_key_values ? std::make_optional(**past_key_values) : std::nullopt");
             auto extract_layer_hidden_states = args_.get_many<size_t>("--extract_layer_hidden_state");
 
             Qwen3Model model(config);
@@ -178,11 +178,11 @@ public:
 
                 auto output = model.forward(
                     scope,
-                    input_ids,
-                    input_embeds,
-                    attention_mask,
-                    position_ids,
-                    past_key_values,
+                    input_ids ? std::make_optional(**input_ids) : std::nullopt,
+                    input_embeds ? std::make_optional(**input_embeds) : std::nullopt,
+                    attention_mask ? std::make_optional(**attention_mask) : std::nullopt,
+                    position_ids ? std::make_optional(**position_ids) : std::nullopt,
+                    past_key_values ? std::make_optional(**past_key_values) : std::nullopt,
                     use_cache,
                     extract_layer_hidden_states.empty() ? nullptr : &extract_hidden_states);
 
@@ -213,12 +213,12 @@ public:
             config.num_key_value_heads = args_.get_optional<int64_t>("--num_key_value_heads").value_or(config.num_key_value_heads);
             config.max_position_embeddings = args_.get_optional<int64_t>("--max_position_embeddings").value_or(config.max_position_embeddings);
 
-            auto input_ids = args_.get_optional<Tensor>("--input_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
-            auto attention_mask = args_.get_optional<Tensor>("--attention_mask", {computation.desc()->context()});
-            auto position_ids = args_.get_optional<Tensor>("--position_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
-            auto past_key_values = args_.get_optional<Tensor>("--past_key_values", {computation.desc()->context()});
-            auto inputs_embeds = args_.get_optional<Tensor>("--inputs_embeds", {computation.desc()->context()});
-            auto labels = args_.get_optional<Tensor>("--labels", {computation.desc()->context()});
+            auto input_ids = args_.get_optional<Computation<Tensor>>("--input_ids", {computation, Tensor::DType<int32_t>::value});
+            auto attention_mask = args_.get_optional<Computation<Tensor>>("--attention_mask", {computation});
+            auto position_ids = args_.get_optional<Computation<Tensor>>("--position_ids", {computation, Tensor::DType<int32_t>::value});
+            auto past_key_values = args_.get_optional<Computation<Tensor>>("--past_key_values", {computation});
+            auto inputs_embeds = args_.get_optional<Computation<Tensor>>("--inputs_embeds", {computation});
+            auto labels = args_.get_optional<Computation<Tensor>>("--labels", {computation});
             auto use_cache = args_.get_optional<bool>("--use_cache");
             auto logits_to_keep = args_.get_optional<int>("--logits_to_keep").value_or(0);
             
@@ -233,12 +233,12 @@ public:
                 // No hidden-state extraction: the logits are the output.
                 return model.forward(
                     scope,
-                    input_ids,
-                    attention_mask,
-                    position_ids,
-                    past_key_values,
-                    inputs_embeds,
-                    labels,
+                    input_ids ? std::make_optional(**input_ids) : std::nullopt,
+                    attention_mask ? std::make_optional(**attention_mask) : std::nullopt,
+                    position_ids ? std::make_optional(**position_ids) : std::nullopt,
+                    past_key_values ? std::make_optional(**past_key_values) : std::nullopt,
+                    inputs_embeds ? std::make_optional(**inputs_embeds) : std::nullopt,
+                    labels ? std::make_optional(**labels) : std::nullopt,
                     use_cache,
                     logits_to_keep
                 ).value();

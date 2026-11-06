@@ -35,14 +35,6 @@ public:
         // If nullopt, random noise is generated instead.
         std::optional<std::vector<float>> init_latents;
         size_t max_sequence_length = 512;
-        //
-        // Tiled VAE decode/encode: bounds the full-resolution VAE
-        // activation memory to the tile size (diffusers' enable_tiling).
-        // The tile sizes are in pixels; 0 disables tiling. Images within
-        // a single tile are decoded/encoded exactly like the untiled path.
-        //
-        int decode_tile_size = 512;
-        int encode_tile_size = 512;
     };
 
     static Flux2KleinPipeline from_pretrained(Context& vae_context, Context& text_encoder_context, Context& transformer_context, const std::filesystem::path& path);
@@ -50,22 +42,15 @@ public:
     Flux2KleinPipeline(Flux2Transformer2DModel&& transformer,
                        AutoencoderKLFlux2&& vae,
                        Qwen3ForCausalLM&& text_encoder,
-                       Qwen2TokenizerFast&& tokenizer);
+                       Qwen2TokenizerFast&& tokenizer,
+                       Computation<void> computation);
     
-    Computation<Tensor> operator()(
-        Context& vae_context,
-        Context& text_encoder_context,
-        Context& transformer_context,
-        GenerationOptions&& options);
+    Computation<Tensor> operator()(GenerationOptions&& options);
 
     // Encodes reference images into packed latents (B, N, 4 * C), where N
     // is the sum of the packed token counts of all images. Returns
-    // std::nullopt when there are no images. tile_size is the VAE encode
-    // tile size in pixels; 0 disables tiled encoding.
-    //
-    // Each reference image is a state cell (its pixels), so the tiled
-    // encode can run every tile in its own graph scope.
-    std::optional<Computation<Tensor>> encode_images(Computation<void> computation, const std::vector<Image>& images, int batch, int tile_size = 0);
+    // std::nullopt when there are no images.
+    std::optional<Computation<Tensor>> encode_images(Computation<void> computation, const std::vector<Image>& images, int batch);
 
     // Encodes the prompt into text embeddings (B, L, 3 * hidden_dim).
     Tensor encode_prompt(Scope scope, int batch, const std::string& prompt, size_t max_sequence_length);
@@ -85,9 +70,8 @@ public:
         const Tensor& timestep,
         const Tensor& dt);
 
-    // Decodes packed latents into pixels (B, 3, H, W). tile_size is the
-    // VAE decode tile size in pixels; 0 disables tiled decoding.
-    Computation<Tensor> decode(Computation<Tensor> latents, int packed_h, int packed_w, int tile_size = 0);
+    // Decodes packed latents into pixels (B, 3, H, W).
+    Computation<Tensor> decode(Computation<Tensor> latents, int packed_h, int packed_w);
 
     int64_t vae_scale_factor() const {
         return vae_.scale_factor();
@@ -120,10 +104,15 @@ public:
     static Tensor patchify_latents(Tensor latents, int channels, int packed_h, int packed_w);
     static Tensor unpatchify_latents(Tensor latents, int channels, int packed_h, int packed_w);
 
+    Flux2KleinPipeline(Flux2KleinPipeline&&) = default;
+    Flux2KleinPipeline(const Flux2KleinPipeline&) = delete;
+    Flux2KleinPipeline& operator =(const Flux2KleinPipeline&) = delete;
+
 private:
     Flux2Transformer2DModel transformer_;
     AutoencoderKLFlux2 vae_;
     FlowMatchEulerDiscreteScheduler scheduler_;
     Qwen3ForCausalLM text_encoder_;
     Qwen2TokenizerFast tokenizer_;
+    Computation<void> computation_;
 };

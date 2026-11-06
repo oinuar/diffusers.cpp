@@ -7,8 +7,11 @@
 #include "ProgressBar.hpp"
 #include <chrono>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 
 ExecutionRuntime ExecutionRuntime::Default;
+
 
 static std::string format_bytes(size_t bytes) {
     if (bytes >= 1024 * 1024 * 1024) {
@@ -38,20 +41,178 @@ static void print_buffer(const Device& device, size_t bytes, const char* usage) 
               << std::endl;
 }
 
-void ExecutionRuntime::run(Backend& backend, std::mt19937& rng, ComputationDescription& desc, ShardingRuntime* sharding, ProgressBar* progress) const {
+static void bind(std::mt19937& rng, Context& context, bool once_only, std::vector<std::pair<ggml_tensor*, std::vector<std::byte>>>* snapshots = nullptr) {
+    for (auto& [tensor, binding] : context.bindings()) {
+        if (binding.once != once_only)
+            continue;
+
+        // Dead tensors (outside the graph) are not allocated by the
+        // liveness-aware graph allocator: nothing reads their value,
+        // so skip the write.
+        if ((*tensor)->buffer == nullptr)
+            continue;
+
+        auto bytes = binding.provider(rng);
+
+        if (bytes.size() != ggml_nbytes(*tensor))
+            throw std::runtime_error(std::string("bind(): size mismatch for '") + ggml_get_name(*tensor) + "'");
+
+        ggml_backend_tensor_set(*tensor, bytes.data(), 0, bytes.size());
+
+        // Store bound bytes to snapshot for later restoring.
+        if (snapshots)
+            snapshots->emplace_back(*tensor, std::move(bytes));
+    }
+}
+
+static void copy(const Tensor& src, const Tensor& dst) {
+    // A value a scope persists (a save) or the loop state of a repeat
+    // scope (a feedback save) is carried between the scope's buffer and
+    // the state context with a host-side copy: the value is read from
+    // the source tensor (in the scope's buffer, on the scope's backend)
+    // and written into the destination (a state tensor or a consumer
+    // cell, on the CPU).
+    //
+    // Dead tensors (outside the graph) are not allocated by the
+    // liveness-aware graph allocator: nothing reads their value, so
+    // skip the write.
+    if ((*dst)->buffer == nullptr)
+        return;
+
+    size_t nbytes = ggml_nbytes(*src);
+    std::vector<std::byte> data(nbytes);
+    ggml_backend_tensor_get(*src, data.data(), 0, nbytes);
+    ggml_backend_tensor_set(*dst, data.data(), 0, nbytes);
+
+    // std::cerr << "[copy] " << src.name() << " -> " << dst.name() << std::endl;
+}
+
+static void consider_backend(
+    ggml_tensor* t,
+    size_t scope_index,
+    const std::unordered_map<ggml_tensor*, Backend*>& backend_of_weight,
+    const std::unordered_map<ggml_tensor*, size_t>& scope_owner,
+    const std::vector<Backend*>& scope_backends,
+    Backend*& scope_backend
+) {
+    if (t == nullptr)
+        return;
+
+    auto it = backend_of_weight.find(t);
+    if (it == backend_of_weight.end()) {
+        // A tensor of another scope's context (a nested scope
+        // referencing its enclosing scope's chain).
+        auto oit = scope_owner.find(t);
+        if (oit == scope_owner.end() || oit->second == scope_index)
+            return;   // a scope-local tensor (a bound input, a consumer cell): it lives in the scope's own buffer
+
+        // The owner scope precedes this one in the build order,
+        // so its backend is already derived.
+        auto* owner_backend = scope_backends[oit->second];
+        if (scope_backend != nullptr && scope_backend != owner_backend)
+            throw std::runtime_error(
+                "run(): a nested scope's graph references the tensors of a scope "
+                "running on a different backend than the weights it consumes -- "
+                "restructure the computation so the nested scope's tensors live on one backend");
+
+        scope_backend = owner_backend;
+        return;
+    }
+
+    if (scope_backend != nullptr && scope_backend != it->second)
+        throw std::runtime_error(
+            "run(): a scope's graph consumes weights from several backends -- "
+            "restructure the computation so the scope's weights live on one backend");
+
+    scope_backend = it->second;
+}
+
+static Tensor state_cell(ComputationDescription& desc, const Tensor& value) {
+    auto it = desc.state_cells.find(*value);
+    if (it != desc.state_cells.end())
+        return it->second;
+
+    if (desc.find_scope(value) == nullptr)
+        return value;
+
+    Scope state_scope(desc.context());
+    auto cell = Tensor::empty(value.shape(), value.dtype())
+        .name(value.name() + std::string(" (state)"));
+
+    desc.state_cells[*value] = cell;
+
+    return cell;
+}
+
+void ExecutionRuntime::run(
+    const std::vector<std::pair<Context*, Backend*>>& backends,
+    std::mt19937& rng,
+    ComputationDescription& desc,
+    ShardingRuntime* sharding,
+    ProgressBar* progress
+) const {
     // The execution point: all the module forwards have been called —
     // all the low-level ggml tensor chains exist in their contexts.
 
-    auto buft = backend.device().buffer_type();
+    // The pinned (weights) contexts mapped to the backends the weights
+    // are loaded on: a scope's graph runs on the backend of the weights
+    // it consumes.
+    std::unordered_map<Context*, Backend*> backend_of;
+    for (const auto& [ctx, backend] : backends)
+        backend_of[ctx] = backend;
 
-    // A runtime on which the scope-boundary saves cannot run as CPY
-    // nodes of the scopes' graphs (the all-CPU meta device, see
-    // Runtime::use_host_copy): such saves are copied through host
-    // memory after every execution of the producing scope.
-    const bool host_copy_saves = sharding != nullptr && sharding->use_host_copy() || use_host_copy();
+    for (const auto& pin : desc.pinned) {
+        if (!backend_of.count(pin))
+            throw std::runtime_error("run(): the computation's pinned context (weights) has no backend in the backends list");
+    }
+
+    // All the state values live on the CPU for the whole run: holding
+    // the state off the scopes' backends is what lets the scopes run on
+    // different backends. A value crossing a scope boundary is carried
+    // through a state tensor: the producing scope copies it into the
+    // state tensor after its execution, and the consuming scope copies
+    // it from the state tensor into a cell of its own context before it
+    // executes (a graph may only reference the tensors of its own
+    // buffer).
+    Device cpu(GGML_BACKEND_DEVICE_TYPE_CPU);
+    Backend cpu_backend(cpu);
+
+    // The pinned tensors mapped to their context's backend.
+    std::unordered_map<ggml_tensor*, Backend*> backend_of_weight;
+    for (const auto& [ctx, backend] : backend_of) {
+        for (auto t = ggml_get_first_tensor(**ctx); t; t = ggml_get_next_tensor(**ctx, t))
+            backend_of_weight[t] = backend;
+    }
 
     std::vector<ggml_cgraph*> graphs;
     graphs.reserve(desc.scopes.size());
+    std::vector<Backend*> scope_backends;
+    scope_backends.reserve(desc.scopes.size());
+
+    // The scope that owns each scope-context tensor (the build-phase
+    // tensors, looked up as scope-local).
+    std::unordered_map<ggml_tensor*, size_t> scope_owner;
+    for (size_t i = 0; i < desc.scopes.size(); ++i) {
+        if (!desc.scopes[i].context)
+            continue;
+
+        for (auto t = ggml_get_first_tensor(**desc.scopes[i].context); t; t = ggml_get_next_tensor(**desc.scopes[i].context, t))
+            scope_owner[t] = i;
+    }
+
+    // Derive the backend a scope's graph runs on from what the graph
+    // consumes: a node reading a weight of a pinned context (its src
+    // slots) pins the scope to that context's backend (a view node
+    // views through view_src; the view chain is flattened, so view_src
+    // is always the base tensor); a node reading a tensor of another
+    // scope's context (a nested scope referencing its enclosing
+    // scope's chain) pins the scope to the owner's backend -- a graph
+    // may only run on one buffer, and the owner's tensors live in the
+    // owner's. Every consumed pinned / cross-scope tensor resolves to
+    // a single backend -> the scope runs on it. Nothing of either
+    // kind: the scope only moves state values around -> it runs on the
+    // CPU (the state's backend). Several backends: the user must break
+    // the tie by restructuring the computation.
 
     if (progress)
         progress->push("Initializing", desc.scopes.size());
@@ -61,13 +222,11 @@ void ExecutionRuntime::run(Backend& backend, std::mt19937& rng, ComputationDescr
     // already recorded there at build time; ggml_build_forward_expand
     // expands it into the graph (the nodes, and the leaves — the
     // bound inputs of this context and the pre-allocated weights /
-    // state tensors). The save copies are nodes of the graph as well,
-    // except for the host-copy fallback (host_copy_saves above), which
-    // keeps them host-side.
-    //
-    // The graphs must be built BEFORE the meta buffers are allocated:
-    // the meta backend is brittle about this order.
-    for (auto& r : desc.scopes) {
+    // state-bound inputs). The graphs must be built BEFORE the buffers
+    // are allocated: the meta backend is brittle about this order.
+    for (size_t i = 0; i < desc.scopes.size(); ++i) {
+        auto& r = desc.scopes[i];
+
         auto* gf = ggml_new_graph_custom(**r.context, r.context->capacity(), /*grads=*/false);
 
         // Build graph for every output Tensor.
@@ -75,6 +234,18 @@ void ExecutionRuntime::run(Backend& backend, std::mt19937& rng, ComputationDescr
             ggml_build_forward_expand(gf, *out);
 
         graphs.push_back(gf);
+
+        Backend* scope_backend = nullptr;
+        auto* nodes = ggml_graph_nodes(gf);
+        for (int node = 0; node < ggml_graph_n_nodes(gf); ++node) {
+            for (int src = 0; src < GGML_MAX_SRC; ++src)
+                consider_backend(
+                    nodes[node]->src[src], i, backend_of_weight, scope_owner, scope_backends, scope_backend);
+
+            consider_backend(
+                nodes[node]->view_src, i, backend_of_weight, scope_owner, scope_backends, scope_backend);
+        }
+        scope_backends.push_back(scope_backend != nullptr ? scope_backend : &cpu_backend);
 
         if (progress)
             progress->next();
@@ -122,93 +293,90 @@ void ExecutionRuntime::run(Backend& backend, std::mt19937& rng, ComputationDescr
                   << std::endl;
     }
 
-    // Allocate the pinned contexts (the weights): they stay resident for
-    // the whole run -- and every later run -- every scope reads them.
-    // The buffer is owned by the context, so a re-run (or another
-    // computation sharing the weights) skips the allocation.
-    for (auto& pin : desc.pinned) {
-        if (pin == nullptr)
-            continue;
-
-        pin->allocate(buft, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        print_buffer(backend.device(), pin->allocated_size(), " (weights)");
+    // Allocate the pinned contexts (the weights) on their backends:
+    // they stay resident for the whole run -- and every later run --
+    // every scope reads them. The buffer is owned by the context, so a
+    // re-run (or another computation sharing the weights) skips the
+    // allocation.
+    for (auto& [ctx, backend] : backend_of) {
+        ctx->allocate(backend->device().buffer_type(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        print_buffer(backend->device(), ctx->allocated_size(), " (weights)");
     }
 
-    // Allocate the state context that is shared between all the scopes:
-    // it stays resident for the whole run -- and every later run -- it
-    // carries every value the computation dereferenced (the state cells
-    // they were materialized into), and the caller reads the
-    // computation's final value from it.
+    // The state cells: the persistent cells (in the state context, on the
+    // CPU) every value that crosses a scope boundary roundtrips through.
+    // A scope's graph may reference only the tensors of its own buffer, so
+    // a value crossing a scope boundary is carried through the state
+    // context: the producing scope copies the value into its state cell
+    // after every execution (a save), and every consuming scope copies it
+    // from the state cell into a local cell of its own context before it
+    // executes (a load) -- for a repeat scope, before and after every
+    // iteration. A scope's local context therefore never references a
+    // state-context tensor, and the scopes may run on different backends.
+    //
+    // A value the caller dereferenced has its state cell created at the
+    // dereference (the description remembers it); a value that already
+    // lives in the state context (a state() value) is its own state cell;
+    // every other value (a scope output a scope consumes) gets a dedicated
+    // state cell here -- the "need" the dereference registered as the
+    // value's save/load. The state cells join the state context before its
+    // allocation below (the allocation covers the tensors it holds at the
+    // call).
+
+    // Acknowledge the need of the scopes' state cells: allocate a state
+    // cell for every value a scope saves or loads.
+    for (const auto& scope : desc.scopes) {
+        for (const auto& save : scope.saves)
+            (void)state_cell(desc, save.dst_value);
+
+        for (const auto& load : scope.loads)
+            (void)state_cell(desc, load.src_value);
+    }
+
+    // Allocate the state context on the CPU: it stays resident for the
+    // whole run -- and every later run -- it carries every value the
+    // computation dereferenced (the state cells they were materialized
+    // into), and the caller reads the computation's final value from it.
     if (desc.state) {
-        desc.state->allocate(buft, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
-        print_buffer(backend.device(), desc.state->allocated_size(), " (compute)");
+        desc.state->allocate(cpu.buffer_type(), GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+        print_buffer(cpu, desc.state->allocated_size(), " (state)");
     }
 
     if (progress)
         progress->push("Executing", desc.scopes.size());
 
     // The weights: the one-shot bindings are streamed once into the
-    // weights buffer.
-    for (auto& pin : desc.pinned)
-        bind(rng, *pin, /*once_only=*/true);
+    // weights buffers.
+    for (auto& [ctx, backend] : backend_of)
+        bind(rng, *ctx, /*once_only=*/true);
 
     // The state's one-shot bindings: written into the allocated state
     // tensors before any execution reads them.
     if (desc.state)
         bind(rng, *desc.state, /*once_only=*/true);
 
-    // The execution units: the scopes of a unit run as one named
-    // progress step (one increment per scope execution of the unit)
-    // instead of a separate "Computing" progress bar per scope.
-    std::vector<int> unit_of(desc.scopes.size(), -1);
-    std::vector<int> unit_total(desc.units.size(), 0);
-
-    for (size_t u = 0; u < desc.units.size(); ++u) {
-        for (size_t i = desc.units[u].begin; i < desc.units[u].end; ++i) {
-            unit_of[i] = static_cast<int>(u);
-
-            // Count the same scope executions the loop below performs.
-            if (desc.scopes[i].context)
-                unit_total[u] += desc.scopes[i].repeat ? static_cast<int>(desc.scopes[i].repeat->count) : 1;
-        }
-    }
-
-    // The unit whose progress bar is open (-1: none).
-    int unit = -1;
-
+    // Execute each scope.
     for (auto i = 0; i < desc.scopes.size(); ++i) {
         auto& r = desc.scopes[i];
         auto* gf = graphs[i];
+        auto& scope_backend = *scope_backends[i];
 
         if (!r.context)
             continue;
 
-        // Open / close the progress bar of the scope's execution unit.
-        auto scope_unit = unit_of[i];
-
-        if (scope_unit != unit) {
-            if (progress && unit >= 0)
-                progress->pop();
-
-            if (progress && scope_unit >= 0)
-                progress->push(desc.units[scope_unit].name, unit_total[scope_unit]);
-
-            unit = scope_unit;
-        }
-
-        // Allocate this scope's scratch context on demand: at any point
-        // in time only the weights, the state, and at most one scope
-        // context are resident. The tensors are unassigned first: a
-        // re-run finds a clean context (the pointers of the previous
-        // run's freed buffers would otherwise leak into the new
-        // allocation). 
+        // Allocate this scope's scratch context on the scope's backend
+        // (derived from its inputs): at any point in time only the weights,
+        // the state, and at most one scope context are resident. The
+        // tensors are unassigned first: a re-run finds a clean context
+        // (the pointers of the previous run's freed buffers would
+        // otherwise leak into the new allocation).
         //
         // Liveness-aware allocation (the graph allocator): a tensor's
         // storage is freed as soon as the graph stops consuming it, so
         // the buffer holds the peak of simultaneously-live tensors
         // instead of every tensor of the graph.
-        r.context->allocate_graph(gf, buft);
-        print_buffer(backend.device(), r.context->allocated_size(), " (graph)");
+        r.context->allocate_graph(gf, scope_backend.device().buffer_type());
+        print_buffer(scope_backend.device(), r.context->allocated_size(), " (graph)");
 
         // A PARTIAL (row-parallel) tensor on a device with a zero-sized
         // slice is never computed (the meta backend disables the compute
@@ -237,74 +405,49 @@ void ExecutionRuntime::run(Backend& backend, std::mt19937& rng, ComputationDescr
         // tensors (ggml_backend_tensor_set).
         bind(rng, *r.context, /*once_only=*/true, r.repeat ? &snapshots : nullptr);
 
-        // Handle repeating computation with re-binding and state carrying.
-        if (r.repeat) {
-            // A unit scope advances the unit's progress bar below.
-            if (progress && scope_unit < 0)
-                progress->push("Computing (" + std::to_string(ggml_graph_n_nodes(gf)) + " graph nodes)", r.repeat->count);
+        ComputationScope::Repeat no_repeat{1, 0};
+        auto& repeat = r.repeat ? *r.repeat : no_repeat;
 
-            // The graph is a single allocation with multiple computations:
-            // compute the SAME graph repeatedly. The loop state is carried
-            // by the saves: the body's output is written back into the
-            // loop's state cell on every execution -- by a CPY node of
-            // the graph (in place: the CPY node is a view of the cell, so
-            // the cell's storage in the state buffer is the node's), or
-            // by a host-side copy when the runtime cannot run the node
-            // (host_copy_saves above).
+        if (progress)
+            progress->push("Computing (" + std::to_string(ggml_graph_n_nodes(gf)) + " graph nodes)", repeat.count);
 
-            for (r.repeat->iter = 0; r.repeat->iter < r.repeat->count; ++r.repeat->iter) {
-                // The re-bindable inputs: rewritten on every (re-)execution.
-                bind(rng, *r.context, /*once_only=*/false);
+        // The graph is a single allocation with multiple computations:
+        // compute the SAME graph repeatedly. The loop state is carried
+        // through the state context: before every iteration the
+        // iteration value is copied from the state context into the
+        // scope's context (the loads), and after every iteration the
+        // iteration result is copied back from the scope's context
+        // into the state context (the saves).
+        for (repeat.iter = 0; repeat.iter < repeat.count; ++repeat.iter) {
+            // The values this scope consumes: the state cells are copied
+            // into the scope-local cells before the execution (the graph
+            // may only reference the tensors of its own buffer).
+            for (const auto& load : r.loads)
+                copy(state_cell(desc, load.src_value), load.cell);
 
-                // Restore the once-only inputs the graph allocator may have
-                // reused in place during the previous execution.
-                for (auto& [t, data] : snapshots)
-                    ggml_backend_tensor_set(t, data.data(), 0, data.size());
-
-                if (ggml_backend_graph_compute(*backend, gf) != GGML_STATUS_SUCCESS)
-                    throw std::runtime_error("run(): ggml_backend_graph_compute failed");
-
-                // Copy feedback tensors (the host-copy fallback: the
-                // runtime cannot run the CPY node, see above).
-                if (host_copy_saves)
-                    for (const auto& save : r.saves)
-                        if (save.is_feedback)
-                            copy(save.src, save.dst);
-
-                if (progress)
-                    progress->next();
-            }
-
-            if (progress && scope_unit < 0)
-                progress->pop();
-        }
-
-        // Otherwise, handle singular computation.
-        else {
-            if (progress && scope_unit < 0)
-                progress->push("Computing (" + std::to_string(ggml_graph_n_nodes(gf)) + " graph nodes)", 1);
-
-            // The re-bindable inputs of a single-execution scope have no
-            // iter clock to read, so they are written once, right before the
-            // (only) execution.
+            // The re-bindable inputs: rewritten on every (re-)execution.
             bind(rng, *r.context, /*once_only=*/false);
 
-            if (ggml_backend_graph_compute(*backend, gf) != GGML_STATUS_SUCCESS)
+            // Restore the once-only inputs the graph allocator may have
+            // reused in place during the previous execution.
+            for (auto& [t, data] : snapshots)
+                ggml_backend_tensor_set(t, data.data(), 0, data.size());
+
+            if (ggml_backend_graph_compute(*scope_backend, gf) != GGML_STATUS_SUCCESS)
                 throw std::runtime_error("run(): ggml_backend_graph_compute failed");
+
+            // The values this scope persists: the outputs are copied into
+            // the state cells after the execution (the state lives on the
+            // CPU, the scope's outputs on the scope's backend).
+            for (const auto& save : r.saves)
+                copy(save.src, state_cell(desc, save.dst_value));
 
             if (progress)
                 progress->next();
-
-            if (progress && scope_unit < 0)
-                progress->pop();
         }
 
-        // Copy state tensors (the host-copy fallback: the runtime
-        // cannot run the CPY node, see above).
-        if (host_copy_saves)
-            for (const auto& save : r.saves)
-                if (!save.is_feedback)
-                    copy(save.src, save.dst);
+        if (progress)
+            progress->pop();
 
         // The scope is done: free its buffer. Nothing in the scope
         // context leaks outside -- the values that survive are in the
@@ -312,50 +455,8 @@ void ExecutionRuntime::run(Backend& backend, std::mt19937& rng, ComputationDescr
         r.context->release();
     }
 
-    if (progress && unit >= 0)
-        progress->pop();
-
     if (progress)
         progress->pop();
-}
-
-void ExecutionRuntime::bind(std::mt19937& rng, Context& context, bool once_only, std::vector<std::pair<ggml_tensor*, std::vector<std::byte>>>* snapshots) const {
-    for (auto& [tensor, binding] : context.bindings()) {
-        if (binding.once != once_only)
-            continue;
-
-        // Dead tensors (outside the graph) are not allocated by the
-        // liveness-aware graph allocator: nothing reads their value,
-        // so skip the write.
-        if ((*tensor)->buffer == nullptr)
-            continue;
-
-        auto bytes = binding.provider(rng);
-
-        if (bytes.size() != ggml_nbytes(*tensor))
-            throw std::runtime_error(std::string("bind(): size mismatch for '") + ggml_get_name(*tensor) + "'");
-
-        ggml_backend_tensor_set(*tensor, bytes.data(), 0, bytes.size());
-
-        // Store bound bytes to snapshot for later restoring.
-        if (snapshots)
-            snapshots->emplace_back(*tensor, std::move(bytes));
-    }
-}
-
-void ExecutionRuntime::copy(const Tensor& src, const Tensor& dst) const {
-    // A tensor in a temporary context is copied into the state context
-    // (a save) or back into the loop state of the same graph (a repeat
-    // feedback): the value is read from the source tensor and written
-    // into the destination tensor. This is the host-copy fallback for
-    // runtimes that cannot run the save as a CPY node of the graph
-    // (host_copy_saves in run()).
-    size_t nbytes = ggml_nbytes(*src);
-    std::vector<std::byte> data(nbytes);
-    ggml_backend_tensor_get(*src, data.data(), 0, nbytes);
-    ggml_backend_tensor_set(*dst, data.data(), 0, nbytes);
-
-    // std::cerr << "[copy] " << src.name() << " -> " << dst.name() << std::endl;
 }
 
 // -------------------------------------------------------------------------

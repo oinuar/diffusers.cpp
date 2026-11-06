@@ -60,7 +60,7 @@ public:
             auto in_features = args_.get_one<int64_t>("--in_features");
             auto out_features = args_.get_one<int64_t>("--out_features");
             auto bias = args_.get_optional<bool>("--bias").value_or(true);
-            auto x = args_.get_one<Tensor>("--x", {computation.desc()->context()});
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
 
             Linear model(in_features, out_features, bias);
 
@@ -70,7 +70,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, x);
+                return model.forward(scope, *x);
             });
 
             return Computation<Tensor>::all(result);
@@ -79,12 +79,12 @@ public:
         if (args_.get(0) == "SiLU") {
             Computation<void> computation({&context});
 
-            auto x = args_.get_one<Tensor>("--x", {computation.desc()->context()});
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
 
             SiLU model;
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, x);
+                return model.forward(scope, *x);
             });
 
             return Computation<Tensor>::all(result);
@@ -96,7 +96,7 @@ public:
             auto dim = args_.get_one<int64_t>("--dim");
             auto eps = args_.get_optional<float>("--eps").value_or(1e-5f);
             auto elementwise_affine = args_.get_optional<bool>("--elementwise_affine").value_or(true);
-            auto x = args_.get_one<Tensor>("--x", {computation.desc()->context()});
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
 
             RMSNorm model(dim, eps, elementwise_affine);
 
@@ -106,7 +106,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, x);
+                return model.forward(scope, *x);
             });
 
             return Computation<Tensor>::all(result);
@@ -119,7 +119,7 @@ public:
             auto eps = args_.get_optional<float>("--eps").value_or(1e-5f);
             auto elementwise_affine = args_.get_optional<bool>("--elementwise_affine").value_or(true);
             auto bias = args_.get_optional<bool>("--bias").value_or(true);
-            auto x = args_.get_one<Tensor>("--x", {computation.desc()->context()});
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
 
             LayerNorm model(dim, eps, elementwise_affine, bias);
 
@@ -129,7 +129,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, x);
+                return model.forward(scope, *x);
             });
 
             return Computation<Tensor>::all(result);
@@ -143,7 +143,7 @@ public:
             auto eps = args_.get_optional<float>("--eps").value_or(1e-5f);
             auto affine = args_.get_optional<bool>("--affine").value_or(true);
             auto bias = args_.get_optional<bool>("--bias").value_or(true);
-            auto input = args_.get_one<Tensor>("--input", {computation.desc()->context()});
+            auto input = args_.get_one<Computation<Tensor>>("--input", {computation});
 
             GroupNorm model(num_groups, num_channels, eps, affine, bias);
 
@@ -153,7 +153,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, input);
+                return model.forward(scope, *input);
             });
 
             return Computation<Tensor>::all(result);
@@ -168,7 +168,7 @@ public:
             auto stride = args_.get_optional<int64_t>("--stride").value_or(1);
             auto padding = args_.get_optional<int64_t>("--padding").value_or(0);
             auto bias = args_.get_optional<bool>("--bias").value_or(true);
-            auto x = args_.get_one<Tensor>("--x", {computation.desc()->context()});
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
 
             Conv2d model(in_channels, out_channels, kernel_size, stride, padding, bias);
 
@@ -178,7 +178,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, x);
+                return model.forward(scope, *x);
             });
 
             return Computation<Tensor>::all(result);
@@ -187,15 +187,15 @@ public:
         if (args_.get(0) == "FlashAttention") {
             Computation<void> computation({&context});
 
-            auto q = args_.get_one<Tensor>("--q", {computation.desc()->context()});
-            auto k = args_.get_one<Tensor>("--k", {computation.desc()->context()});
-            auto v = args_.get_one<Tensor>("--v", {computation.desc()->context()});
-            auto mask = args_.get_optional<Tensor>("--mask", {computation.desc()->context()});
+            auto q = args_.get_one<Computation<Tensor>>("--q", {computation});
+            auto k = args_.get_one<Computation<Tensor>>("--k", {computation});
+            auto v = args_.get_one<Computation<Tensor>>("--v", {computation});
+            auto mask = args_.get_optional<Computation<Tensor>>("--mask", {computation});
 
             FlashAttentionOp attention;
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return attention(scope.context(), q, k, v, mask);
+                return attention(scope.context(), *q, *k, *v, mask ? std::make_optional(**mask) : std::nullopt);
             });
 
             return Computation<Tensor>::all(result);
@@ -207,7 +207,7 @@ public:
             auto num_embeddings = args_.get_one<int64_t>("--num_embeddings");
             auto embedding_dim = args_.get_one<int64_t>("--embedding_dim");
             auto padding_idx = args_.get_optional<int64_t>("--padding_idx");
-            auto input = args_.get_one<Tensor>("--input", {computation.desc()->context(), Tensor::DType<int32_t>::value});
+            auto input = args_.get_one<Computation<Tensor>>("--input", {computation, Tensor::DType<int32_t>::value});
 
             Embedding model(num_embeddings, embedding_dim, padding_idx);
 
@@ -217,7 +217,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, input);
+                return model.forward(scope, *input);
             });
 
             return Computation<Tensor>::all(result);

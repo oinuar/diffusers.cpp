@@ -25,24 +25,9 @@ class MetaDevice : public Device {
 public:
     typedef std::map<const ggml_tensor*, ggml_backend_meta_split_state> Splits;
 
-    explicit MetaDevice(std::vector<ggml_backend_dev_t> devices)
-        : Device(ggml_backend_meta_device(devices.data(), devices.size(), get_split_state, this)),
-          n_devices_(devices.size()), tensor_split_(n_devices_, 0.0f)
-    {
-    }
-
-    static MetaDevice all(enum ggml_backend_dev_type type) {
-        std::vector<ggml_backend_dev_t> devices;
-
-        for (auto i = 0; i < ggml_backend_dev_count(); ++i) {
-            auto dev = ggml_backend_dev_get(i);
-
-            if (ggml_backend_dev_type(dev) == type)
-                devices.push_back(dev);
-        }
-
-        return MetaDevice(devices);
-    }
+    template <typename... Args>
+    explicit MetaDevice(Args&&... args)
+        : MetaDevice({ *Device(std::forward<Args>(args))... }) {}
 
     size_t count() const {
         return n_devices_;
@@ -104,6 +89,12 @@ private:
     Splits splits_;
     size_t n_devices_;
     std::vector<float> tensor_split_;
+
+    MetaDevice(std::vector<ggml_backend_dev_t> devices)
+        : Device(ggml_backend_meta_device(devices.data(), devices.size(), get_split_state, this)),
+          n_devices_(devices.size()), tensor_split_(n_devices_, 0.0f)
+    {
+    }
 
     static ggml_backend_meta_split_state get_split_state(const ggml_tensor* tensor, void* ud) {
         return reinterpret_cast<MetaDevice*>(ud)->split(tensor);

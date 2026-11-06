@@ -18,7 +18,7 @@
 
 
 // 4D txt_ids: (B, L, 4) -> [0, 0, 0, l]
-static Tensor prepare_txt_ids(Scope scope, int batch, int64_t seq_len) {
+static Computation<Tensor> prepare_txt_ids(Computation<void> computation, int batch, int64_t seq_len) {
     // matches:
     //  t = torch.arange(1)
     //  h = torch.arange(1)
@@ -26,7 +26,7 @@ static Tensor prepare_txt_ids(Scope scope, int batch, int64_t seq_len) {
     //  l = torch.arange(L)
     //  coords = torch.cartesian_prod(t, h, w, l)
     // GGML RoPE expects position IDs to be 32b integers.
-    return scope.context().create<int32_t>({batch, seq_len, 4},
+    return computation.state({batch, seq_len, 4},
         [=](std::mt19937&) {
             std::vector<int32_t> ids(size_t(batch) * seq_len * 4, 0);
             for (int b = 0; b < batch; ++b) {
@@ -43,11 +43,11 @@ static Tensor prepare_txt_ids(Scope scope, int batch, int64_t seq_len) {
 }
 
 // 4D img_ids: (B, N, 4) -> [0, y, x, 0]
-static Tensor prepare_img_ids(Scope scope, int batch, int packed_h, int packed_w) {
+static Computation<Tensor> prepare_img_ids(Computation<void> computation, int batch, int packed_h, int packed_w) {
     int64_t N = int64_t(packed_h) * packed_w;
 
     // GGML RoPE expects position IDs to be 32b integers.
-    return scope.context().create<int32_t>({batch, N, 4},
+    return computation.state({batch, N, 4},
         [=](std::mt19937&) {
             std::vector<int32_t> ids(size_t(batch) * N * 4, 0);
             for (int b = 0; b < batch; ++b) {
@@ -66,7 +66,7 @@ static Tensor prepare_img_ids(Scope scope, int batch, int packed_h, int packed_w
 }
 
 // 4D image_latent_ids for img2img: (B, N_ref, 4) -> [scale + i*scale, y, x, 0]
-static Tensor prepare_ref_image_ids(Scope scope, int batch, const std::vector<Image>& images, int vae_multiple) {
+static Computation<Tensor> prepare_ref_image_ids(Computation<void> computation, int batch, const std::vector<Image>& images, int vae_multiple) {
     int64_t total_tokens = 0;
 
     for (const auto& image : images) {
@@ -77,7 +77,7 @@ static Tensor prepare_ref_image_ids(Scope scope, int batch, const std::vector<Im
     }
 
     // GGML RoPE expects position IDs to be 32b integers.
-    return scope.context().create<int32_t>(
+    return computation.state(
         {batch, total_tokens, 4},
         [=, &images](std::mt19937&) {
             std::vector<int32_t> ids(
@@ -264,26 +264,17 @@ Flux2KleinPipeline::Flux2KleinPipeline(
     Flux2Transformer2DModel&& transformer,
     AutoencoderKLFlux2&& vae,
     Qwen3ForCausalLM&& text_encoder,
-    Qwen2TokenizerFast&& tokenizer
+    Qwen2TokenizerFast&& tokenizer,
+    Computation<void> computation
 ) : transformer_(std::move(transformer)),
     vae_(std::move(vae)),
     text_encoder_(std::move(text_encoder)),
-    tokenizer_(std::move(tokenizer))
+    tokenizer_(std::move(tokenizer)),
+    computation_(computation)
 {
 }
 
-Computation<Tensor> Flux2KleinPipeline::operator()(
-    Context& vae_context,
-    Context& text_encoder_context,
-    Context& transformer_context,
-    GenerationOptions&& options)
-{
-    Computation<void> computation({
-        &vae_context,
-        &text_encoder_context,
-        &transformer_context
-    });
-
+Computation<Tensor> Flux2KleinPipeline::operator()(GenerationOptions&& options) {
     if (options.height % vae_.scale_factor() != 0 || options.width % vae_.scale_factor() != 0)
         throw std::runtime_error("height/width must be divisible by VAE's scale factor");
 
@@ -307,25 +298,25 @@ Computation<Tensor> Flux2KleinPipeline::operator()(
         img = preprocess_reference_image(img, vae_multiple);
 
     // 2. Encode images to latents.
-    auto image_latents = encode_images(computation, options.images, batch, options.encode_tile_size);
+    auto image_latents = encode_images(computation_, options.images, batch);
 
     // 3. Encode the prompt into text embeddings.
-    auto prompt_embeds = computation
+    auto prompt_embeds = computation_
         .scope([&](Scope scope) -> Tensor {
             return encode_prompt(scope, batch, options.prompt, options.max_sequence_length);
         });
 
     // 4. Generate RoPE embeddings.
-    auto img_ids = prepare_img_ids(computation.desc()->context(), batch, packed_h, packed_w);
-    auto txt_ids = prepare_txt_ids(computation.desc()->context(), batch, options.max_sequence_length);
+    auto img_ids = prepare_img_ids(computation_, batch, packed_h, packed_w);
+    auto txt_ids = prepare_txt_ids(computation_, batch, options.max_sequence_length);
     auto image_latent_ids = options.images.empty()
         ? std::nullopt
-        : std::make_optional(prepare_ref_image_ids(computation.desc()->context(), batch, options.images, vae_.scale_factor() * 2));
+        : std::make_optional(prepare_ref_image_ids(computation_, batch, options.images, vae_.scale_factor() * 2));
 
     // 5. Create initial latents.
     auto latents = options.init_latents
-        ? make_init_latents(computation, batch, packed_h, packed_w, vae_.latent_channels(), std::move(*options.init_latents))
-        : make_packed_latents(computation, batch, packed_h, packed_w, vae_.latent_channels());
+        ? make_init_latents(computation_, batch, packed_h, packed_w, vae_.latent_channels(), std::move(*options.init_latents))
+        : make_packed_latents(computation_, batch, packed_h, packed_w, vae_.latent_channels());
 
     auto mu = compute_empirical_mu(image_seq_len, options.num_inference_steps);
     const int n = options.num_inference_steps;
@@ -353,21 +344,21 @@ Computation<Tensor> Flux2KleinPipeline::operator()(
             scope,
             latents,
             *prompt_embeds,
-            img_ids,
-            txt_ids,
+            *img_ids,
+            *txt_ids,
             image_latents ? std::make_optional(**image_latents) : std::nullopt,
-            image_latent_ids,
+            image_latent_ids ? std::make_optional(**image_latent_ids) : std::nullopt,
             timestep,
             dt);
     });
 
     // 7. Decode latents to pixels.
-    auto decoded = decode(latents, packed_h, packed_w, options.decode_tile_size);
+    auto decoded = decode(latents, packed_h, packed_w);
 
     return decoded;
 }
 
-std::optional<Computation<Tensor>> Flux2KleinPipeline::encode_images(Computation<void> computation, const std::vector<Image>& images, int batch, int tile_size) {
+std::optional<Computation<Tensor>> Flux2KleinPipeline::encode_images(Computation<void> computation, const std::vector<Image>& images, int batch) {
     if (images.empty())
         return std::nullopt;
 
@@ -377,8 +368,6 @@ std::optional<Computation<Tensor>> Flux2KleinPipeline::encode_images(Computation
     packed_imgs.reserve(images.size());
 
     for (auto& img : images) {
-        // The pixels of each reference image are a state cell, so the
-        // tiled encode can run every tile in its own graph scope.
         auto img_tensor = computation.state(
             {1, 3, static_cast<int64_t>(img.height()), static_cast<int64_t>(img.width())},
             [img](std::mt19937&) {
@@ -386,16 +375,9 @@ std::optional<Computation<Tensor>> Flux2KleinPipeline::encode_images(Computation
             });
 
         // (B, C, H / scale, W / scale)
-        std::vector<Computation<Tensor>> encode_unit;
-
-        if (tile_size > 0)
-            encode_unit = vae_.encode_tiled(img_tensor, tile_size, tile_size);
-        else
-            encode_unit = {
-                img_tensor.scope([this](Scope scope, Tensor sample) -> Tensor {
-                    return this->vae_.encode(scope, sample).mode();
-                })
-            };
+        auto mode = img_tensor.scope([this](Scope scope, Tensor sample) -> Tensor {
+            return this->vae_.encode(scope, sample).mode();
+        });
 
         auto packed_h = img.height() / vae_multiple;
         auto packed_w = img.width() / vae_multiple;
@@ -403,7 +385,7 @@ std::optional<Computation<Tensor>> Flux2KleinPipeline::encode_images(Computation
         // 1. Patchify: (B, C, H, W) -> (B, 4C, H/2, W/2)
         // 2. Apply BN normalization to the patchified latents.
         // 3. Pack: (B, 4C, H/2, W/2) -> (B, H/2 * W/2, 4C)
-        auto packed = encode_unit.back().scope([this, packed_h, packed_w](Scope scope, Tensor mode) -> Tensor {
+        auto packed = mode.scope([this, packed_h, packed_w](Scope scope, Tensor mode) -> Tensor {
             auto patched = patchify_latents(mode, vae_.latent_channels(), packed_h, packed_w);
 
             auto bn_mean = (*vae_.bn()->running_mean())->reshape({1, -1, 1, 1});
@@ -413,11 +395,7 @@ std::optional<Computation<Tensor>> Flux2KleinPipeline::encode_images(Computation
             return pack_latents(patched);
         });
 
-        // One execution unit for the whole reference-image encode step
-        // (the VAE encode scopes plus the pack scope).
-        encode_unit.push_back(packed);
-
-        packed_imgs.push_back(Computation<Tensor>::unit("VAE encode", encode_unit));
+        packed_imgs.push_back(packed);
     }
 
     // Concatenate the reference images along the token dimension:
@@ -548,8 +526,8 @@ Tensor Flux2KleinPipeline::denoise(
     return scheduler_.integrate(scope, noise_pred, latents, dt);
 }
 
-Computation<Tensor> Flux2KleinPipeline::decode(Computation<Tensor> latents, int packed_h, int packed_w, int tile_size) {
-    auto z = latents.scope([&](Scope scope, Tensor latents) -> Tensor {
+Computation<Tensor> Flux2KleinPipeline::decode(Computation<Tensor> latents, int packed_h, int packed_w) {
+    return latents.scope([&](Scope scope, Tensor latents) -> Tensor {
         // 1. Unpack to patch grid (B, 4C, ph, pw)
         auto z_packed = unpack_latents(latents, packed_h, packed_w);
 
@@ -561,24 +539,9 @@ Computation<Tensor> Flux2KleinPipeline::decode(Computation<Tensor> latents, int 
         // 3. unpatchify to spatial latents (B, C, 2ph, 2pw)
         auto z = unpatchify_latents(z_packed, vae_.latent_channels(), packed_h, packed_w);
 
-        // 4. VAE decode (non-tiled).
-        if (tile_size == 0)
-            return vae_.decode(scope, z);
-
-        return z;
+        // 4. VAE decode (B, 3, H, W)
+        return vae_.decode(scope, z);
     });
-
-    // 2. VAE decode (tiled).
-    if (tile_size > 0) {
-        auto decode_unit = vae_.decode_tiled(z, tile_size, tile_size);
-        decode_unit.insert(decode_unit.begin(), z);
-
-        // One execution unit for the whole VAE decode step (the unpack
-        // scope, the tile scopes, and the final scope).
-        return Computation<Tensor>::unit("VAE decode", decode_unit);   // (B, 3, H, W)
-    }
-
-    return Computation<Tensor>::unit("VAE decode", {z});
 }
 
 Flux2KleinPipeline Flux2KleinPipeline::from_pretrained(Context& vae_context, Context& text_encoder_context, Context& transformer_context, const std::filesystem::path& path) {
@@ -622,7 +585,8 @@ Flux2KleinPipeline Flux2KleinPipeline::from_pretrained(Context& vae_context, Con
         std::move(transformer),
         std::move(vae),
         std::move(text_encoder),
-        std::move(tokenizer)
+        std::move(tokenizer),
+        Computation<void>({&vae_context, &text_encoder_context, &transformer_context})
     );
 
     return std::move(pipeline);

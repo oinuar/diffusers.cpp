@@ -48,6 +48,10 @@ public:
         return current_runtime_ != nullptr;
     }
 
+    static bool has_context() {
+        return current_context_ != nullptr;
+    }
+
     static Context& context() {
         if (!current_context_)
             throw std::runtime_error("context(): No active Scope");

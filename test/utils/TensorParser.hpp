@@ -8,6 +8,7 @@
 #include <cctype>
 #include "./ArgumentParser.hpp"
 #include "ggml/Tensor.hpp"
+#include "ggml/Computation.hpp"
 #include "ggml/Context.hpp"
 
 template <>
@@ -265,4 +266,38 @@ public:
                 ++i_;
         }
     };
+};
+
+// Parses a tensor into the computation's state context and returns it as a
+// computation value. The state value enters any scope body through its
+// local cell (a leaf in the scope's temporary context that the
+// ExecutionRuntime fills from the state context before the scope runs),
+// so the scope graph never references the state-context tensor directly.
+template <>
+struct ArgumentParser::parser<Computation<Tensor>> {
+    parser(Computation<void> computation, const ggml_type& dtype = Tensor::DType<float>::value)
+        : computation_(computation), dtype_(dtype)
+    {
+    }
+
+    Computation<Tensor> operator ()(const std::string& option, const std::string& value) const {
+        ArgumentParser::parser<Tensor>::TensorParser parser(option, value, dtype_);
+
+        try {
+            auto [shape, data] = parser.parse();
+
+            Scope scope(computation_.desc()->context());
+            auto tensor = ArgumentParser::parser<Tensor>::create(scope.context(), shape, std::move(data), dtype_);
+
+            tensor.name(option.c_str());
+
+            return Computation<Tensor>(std::move(tensor), computation_.desc());
+        } catch (const std::runtime_error& error) {
+            throw std::runtime_error("invalid argument " + option + ": " + error.what());
+        }
+    }
+
+private:
+    Computation<void> computation_;
+    ggml_type dtype_;
 };

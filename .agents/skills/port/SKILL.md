@@ -1,6 +1,7 @@
 ---
 name: port
 description: Use when a Python reference (diffusers / transformers / torch) is turned into a working, tested C++ port.
+disable-model-invocation: true
 ---
 # Porting Guide
 

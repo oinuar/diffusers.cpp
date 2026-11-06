@@ -2,6 +2,7 @@
 
 #include "ggml/Runtime.hpp"
 #include "ggml/Computation.hpp"
+#include <utility>
 
 class Device;
 class ShardingRuntime;
@@ -13,6 +14,26 @@ public:
     static ExecutionRuntime Default;
 
     // Executes the computation in one pass and returns its final value.
+    //
+    // backends maps every pinned (weights) context to the backend the
+    // weights are loaded on. Each scope's graph runs on the backend of
+    // the weights it consumes: a scope whose graph leaves (directly, or
+    // through a view) all live in the pinned contexts of a single
+    // backend runs on that backend; a scope with no pinned leaves (one
+    // that only moves state values around) runs on the CPU; a scope
+    // whose leaves span several backends is an error -- the user must
+    // restructure the computation so every scope's weights live on one
+    // backend.
+    //
+    // All the state values live on the CPU for the whole run: the state
+    // context is allocated on the CPU, and every value crossing a scope
+    // boundary roundtrips through its state cell (on the CPU): the
+    // producing scope copies the value into the state cell after every
+    // execution, and every consuming scope copies it from the state cell
+    // into a local cell of its own temporary context before it executes
+    // (for a repeat scope, before and after every iteration). A scope's
+    // local context therefore never references a state-context tensor
+    // directly, so the scopes may run on different backends.
     //
     // Memory management is part of the execution: the pinned (weights)
     // contexts and the state context are allocated once, on the first
@@ -27,14 +48,20 @@ public:
     // caller reads after the scope contexts are freed -- and allocated
     // here with the rest of the state context.
     template <class T>
-    T run(Backend& backend, std::mt19937& rng, Computation<T> computation, ShardingRuntime* sharding = nullptr, ProgressBar* progress = nullptr) const {
+    T run(
+        const std::vector<std::pair<Context*, Backend*>>& backends,
+        std::mt19937& rng,
+        Computation<T> computation,
+        ShardingRuntime* sharding = nullptr,
+        ProgressBar* progress = nullptr
+    ) const {
         // The caller still holds the returned value after run() returns,
         // when the scope contexts are already freed: the final value is
         // an implicit dereference, materialized into the state context
         // like every other dereferenced value.
         auto value = *computation;
 
-        run(backend, rng, *computation.desc(), sharding, progress);
+        run(backends, rng, *computation.desc(), sharding, progress);
 
         return value;
     }
@@ -353,7 +380,11 @@ public:
         ggml_scale_mode mode) override;
 
 private:
-    void bind(std::mt19937& rng, Context& context, bool once_only, std::vector<std::pair<ggml_tensor*, std::vector<std::byte>>>* snapshots = nullptr) const;
-    void copy(const Tensor& src, const Tensor& dst) const;
-    void run(Backend& backend, std::mt19937& rng, ComputationDescription& desc, ShardingRuntime* sharding, ProgressBar* progress) const;
+    void run(
+        const std::vector<std::pair<Context*, Backend*>>& backends,
+        std::mt19937& rng,
+        ComputationDescription& desc,
+        ShardingRuntime* sharding,
+        ProgressBar* progress
+    ) const;
 };

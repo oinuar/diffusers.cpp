@@ -11,8 +11,6 @@
 #include <cstring>
 #include <ggml.h>
 
-class Context;
-
 class Tensor {
 public:
     template<typename T>

@@ -3,11 +3,10 @@
 #include "ggml/Context.hpp"
 #include "ggml/Scope.hpp"
 #include "ggml/Runtime.hpp"
-#include <algorithm>
 #include <deque>
 #include <memory>
 #include <set>
-#include <optional>
+#include <unordered_map>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -21,15 +20,19 @@
 //
 // A scope's temporary context is disposable: once the scope has executed,
 // its buffer is freed. The values that must survive the scopes are exactly
-// value is materialized into a persistent cell in the state context, and
-// the producing scope writes it there after every execution (a save,
-// materialized as a CPY node of the scope's graph).
+// the ones the computation dereferences (operator*): each roundtrips
+// through the state context (on the CPU) -- the producing scope writes the
+// value into its state cell after every execution (a save), and every
+// consuming scope copies it from the state cell into a local cell of its
+// own temporary context before it executes (a load).
 
-// One value crossing a scope boundary: the value (in the producing
-// scope's context) is written into the persistent destination (a state
-// cell) by a CPY node of the producing scope's graph. The CPY node is a
-// view of the destination, so the write happens in the cell's own
-// storage, in place, on any backend (no host-side copy).
+// A scope's graph may reference only the tensors of its own buffer (plus
+// the weights of the backend it runs on), so a scope's local context never
+// references a state-context tensor directly: a state value consumed inside
+// a scope enters the scope's graph through a local cell (a leaf tensor in
+// the scope's temporary context) the ExecutionRuntime fills from the state
+// context. A value the caller reads back outside any scope is materialized
+// into its state cell (in the state context, which stays resident).
 
 struct ComputationScope {
     struct Repeat {
@@ -37,16 +40,35 @@ struct ComputationScope {
         size_t iter; // the loop clock: the per-iteration providers read it
     };
 
+    // A value the scope persists into the state context after every
+    // execution: src is the scope's output (in the scope's temporary
+    // context); the state cell of dst_value (in the state context, on the
+    // CPU) is the cell the ExecutionRuntime copies it into after the scope
+    // executes (after every iteration of a repeat scope). For a value the
+    // scope produces, dst_value is the value itself (src); for a repeat
+    // scope's loop state, dst_value is the carried value (the fold's
+    // initial value) the iteration result replaces.
     struct Save {
         Tensor src;
-        Tensor dst;
-        bool is_feedback;
+        Tensor dst_value;
+    };
+
+    // A value the scope consumes: before the scope executes (before every
+    // iteration of a repeat scope), the ExecutionRuntime copies the state
+    // cell of src_value (in the state context, on the CPU) into cell (a
+    // leaf tensor in the scope's temporary context). The scope's graph
+    // references the cell, never the state cell, so the scope may run on a
+    // different backend than the state context.
+    struct Load {
+        Tensor src_value;
+        Tensor cell;
     };
 
     std::optional<Context> context;     // the graph's scratch (disposable)
     std::vector<Tensor> outputs;        // the graph's outputs (in the temporary context)
     std::optional<Repeat> repeat;       // the graph should repeat
-    std::vector<Save> saves; // the values the scope persists into the state
+    std::vector<Save> saves;            // the values the scope persists into the state context
+    std::vector<Load> loads;            // the values the scope consumes from the state context
 };
 
 // Trait to extract tensors from T and reconstruct T from tensors.
@@ -71,7 +93,7 @@ struct ComputationValue<std::optional<T>> {
         return ComputationValue<T>::wrap(ts);
     }
 
-    static std::optional<T> state(const std::optional<T>& x) {
+    static std::optional<T> empty(const std::optional<T>& x) {
         if (x) return ComputationValue<T>::state(*x);
         return std::nullopt;
     }
@@ -100,11 +122,11 @@ struct ComputationValue<std::vector<T>> {
         return res;
     }
 
-    static std::vector<T> state(const std::vector<T>& x) {
+    static std::vector<T> empty(const std::vector<T>& x) {
         std::vector<T> res;
         res.reserve(x.size());
         for (const auto& elem : x) {
-            res.push_back(ComputationValue<T>::state(elem));
+            res.push_back(ComputationValue<T>::empty(elem));
         }
         return res;
     }
@@ -120,7 +142,7 @@ struct ComputationValue<Tensor> {
         return ts.at(0);
     }
 
-    static Tensor state(const Tensor& t) {
+    static Tensor empty(const Tensor& t) {
         return Tensor::empty(t.shape(), t.dtype());
     }
 
@@ -157,19 +179,12 @@ struct ComputationDescription {
     // captured in the Scope frames.
     std::deque<ComputationScope> scopes;
 
-    // A named group of scopes the ExecutionRuntime treats as one
-    // execution unit: the scopes of the unit run as a single named
-    // progress step (one increment per scope execution) instead of a
-    // separate progress bar per scope. The unit spans the contiguous
-    // scope range [begin, end) of the scopes deque (scopes are only
-    // appended, so the indexes stay valid).
-    struct Unit {
-        std::string name;
-        size_t begin; // first scope index (inclusive)
-        size_t end;   // one past the last scope index
-    };
-
-    std::vector<Unit> units;
+    // The state cell (in the state context) of a value the caller
+    // dereferences: the persistent cell the caller reads the value from
+    // after the run. The state cells of the other values (scope outputs a
+    // scope consumes) are allocated in the state context by the
+    // ExecutionRuntime before the state context is allocated.
+    std::unordered_map<ggml_tensor*, Tensor> state_cells;
 
     Context& context() {
         if (!state)
@@ -200,15 +215,18 @@ struct ComputationDescription {
         return nullptr;
     }
 
-    // The index of the given scope in the scopes deque (scopes.size()
-    // when the scope is not one of the deque's elements).
-    size_t scope_index(const ComputationScope* scope) const {
-        for (size_t i = 0; i < scopes.size(); ++i)
-            if (&scopes[i] == scope)
-                return i;
+    // True when the tensor lives in the state context.
+    bool in_state(const Tensor& t) {
+        if (!state)
+            return false;
 
-        return scopes.size();
+        for (auto cur = ggml_get_first_tensor(**state); cur != nullptr; cur = ggml_get_next_tensor(**state, cur))
+            if (cur == *t)
+                return true;
+
+        return false;
     }
+
 };
 
 template <class T>
@@ -292,76 +310,6 @@ public:
         };
     }
 
-    //
-    // Groups the given computations into one named execution unit.
-    //
-    // Like all(), every computation must belong to the same description
-    // (the scopes of one computation). The scopes that produce the given
-    // values are registered in the description as a single execution
-    // unit: the ExecutionRuntime runs them as one named progress step
-    // (one increment per scope execution) instead of a separate progress
-    // bar per scope, and may use the unit boundary to optimize the
-    // execution.
-    //
-    // The unit spans the scope range from the producing scope of the
-    // first given value to the producing scope of the last given value
-    // (both inclusive); a value that lives outside the scope contexts
-    // (in the state or a pinned context) does not extend the range. The
-    // returned computation carries the value of the last given
-    // computation (the unit's result).
-    //
-    static Computation<T> unit(const std::string& name, const std::vector<Computation<T>>& computations) {
-        if (computations.empty())
-            throw std::runtime_error("unit(): no computations");
-
-        auto desc = computations.front().desc_;
-
-        for (auto& c : computations)
-            if (c.desc_ != desc)
-                throw std::runtime_error(
-                    "unit(): computations have different descriptions");
-
-        size_t begin = 0;
-        size_t end = 0;
-        bool found = false;
-
-        for (auto& c : computations) {
-            for (auto& value : ComputationValue<T>::unwrap(c.ref_)) {
-                auto* scope = desc->find_scope(value);
-
-                if (scope == nullptr)
-                    continue;
-
-                auto index = desc->scope_index(scope);
-
-                if (!found) {
-                    begin = index;
-                    end = index + 1;
-                    found = true;
-                } else {
-                    begin = std::min(begin, index);
-                    end = std::max(end, index + 1);
-                }
-            }
-        }
-
-        if (!found)
-            throw std::runtime_error(
-                "unit(): none of the given values lives in a scope context");
-
-        for (auto& u : desc->units)
-            if (begin < u.end && u.begin < end)
-                throw std::runtime_error(
-                    "unit(): '" + name + "' overlaps the scopes of unit '" + u.name + "'");
-
-        desc->units.push_back({name, begin, end});
-
-        return {
-            computations.back().ref_,
-            desc
-        };
-    }
-
     explicit Computation(std::set<Context*> pinned) : Computation() {
         desc_->pinned = std::move(pinned);
     }
@@ -387,7 +335,7 @@ public:
         auto values = ComputationValue<T>::unwrap(ref_);
 
         for (auto& value : values)
-            value = state(value);
+            value = deref(value);
 
         return ComputationValue<T>::wrap(values);
     }
@@ -398,7 +346,7 @@ public:
         auto values = ComputationValue<T>::unwrap(ref_);
 
         for (auto& value : values)
-            value = state(value);
+            value = deref(value);
 
         ref_ = ComputationValue<T>::wrap(values);
 
@@ -467,6 +415,15 @@ public:
     // computational value. Per-iteration inputs are dynamically rewritten before each
     // execution, and the body's output is fed back into the loop's state cells after
     // every step (as a save) to persist the loop state.
+    //
+    // The carried value roundtrips through the state context on every
+    // iteration: the body receives it through a local cell in the repeat
+    // scope's context (the load the dereference registers), and the
+    // iteration result is saved to the state cell of the carried value --
+    // so before every iteration the ExecutionRuntime copies the value
+    // from the state context into the repeat scope's context, and after
+    // every iteration it copies the iteration result back from the repeat
+    // scope's context into the state context.
     template <class Body>
     auto fold(size_t count, Body body) -> Computation<T> {
         using U = typename FoldResult<Body>::type;
@@ -480,28 +437,30 @@ public:
         if constexpr (std::is_void_v<T>) {
             next = body(scope, r.repeat->iter);
         } else {
+            // The body receives the carried value through a local cell in
+            // the repeat scope's context (the dereference registers the
+            // load).
             next = body(scope, r.repeat->iter, **this);
         }
         
         auto next_values = ComputationValue<U>::unwrap(next);
-        auto curr_values = ComputationValue<T>::unwrap(**this);
 
         for (auto& value : next_values)
             value = ComputationValue<std::decay_t<decltype(value)>>::output(scope, value);
-        
+
         r.outputs = next_values;
 
-        // Add CPY node if host-copies are not used in Runtime.
-        if (!scope.runtime().use_host_copy())
-            for (auto i = 0; i < next_values.size(); ++i)
-                r.outputs.push_back(Tensor(scope.runtime().cpy(*next_values[i], *curr_values[i]), next_values[i].shape()));
+        if constexpr (!std::is_void_v<T>) {
+            // The carried value itself (not the local cell the body
+            // received): the iteration results are saved to its state cell.
+            auto curr_values = ComputationValue<T>::unwrap(ref_);
 
-        for (auto i = 0; i < next_values.size(); ++i)
-            r.saves.push_back({
-                next_values[i], // src
-                curr_values[i], // dst
-                true // is_feedback
-            });
+            for (auto i = 0; i < next_values.size(); ++i)
+                r.saves.push_back({
+                    next_values[i], // src
+                    curr_values[i], // dst_value
+                });
+        }
 
         return *this;
     }
@@ -518,45 +477,113 @@ public:
     }
 
 private:
-    // Materializes the value into the state context when it lives in a
-    // scope's scratch context: the scratch buffer dies with the scope, so
-    // a value consumed across a scope boundary must be copied into a
-    // persistent cell. The cell is allocated in the state context (the
-    // temporarily active context; the active runtime is kept, so a
-    // sharding runtime still traces the cell), and a save is registered
-    // in the producing scope: a CPY node of the scope's graph writes the
-    // value into the cell in place, after every execution of it. Every
-    // materialization of the same value returns the same cell (the
-    // Description deduplicates), and a value that already lives in a
-    // persistent context (the state or a pinned context) is returned
-    // as-is.
-    Tensor state(const Tensor& value) const {
-        auto* scope = desc_->find_scope(value);
+    // The active scope (the scope whose temporary context is the active
+    // context), or nullptr when no scope is active or the active context
+    // is not a scope of this computation.
+    ComputationScope* active_scope() const {
+        if (!Scope::has_context())
+            return nullptr;
 
-        // No scope boundary: no need for state, use as-is.
-        if (scope == nullptr)
+        auto* context = &Scope::context();
+        for (auto& scope : desc_->scopes)
+            if (scope.context && &*scope.context == context)
+                return &scope;
+
+        return nullptr;
+    }
+
+    // Registers the need of a state cell for the value and materializes
+    // it for consumption across a scope boundary: the producing scope's
+    // scratch buffer dies with the scope, so a value a later scope (or
+    // the caller) reads roundtrips through the state context (see
+    // ExecutionRuntime::run).
+    //
+    // A save is registered in the producing scope: after every execution
+    // of the producer, the scope's output is copied into the value's
+    // state cell (in the state context, on the CPU).
+    //
+    // A load is registered in the consuming scope: the value's state cell
+    // is copied into a local cell (a leaf tensor in the scope's temporary
+    // context) before the scope executes -- the scope's graph references
+    // the cell, never the state cell, so a scope's local context never
+    // references a state-context tensor and the scope may run on a
+    // different backend than the state context.
+    //
+    // A value the caller reads back outside any scope is materialized
+    // into its state cell (in the state context, which stays resident for
+    // the whole run). Every materialization of the same value in the same
+    // consumer (scope or caller) returns the same cell, and a value that
+    // is already where the consumer needs it (the consumer's own context,
+    // or a pinned context a graph may reference directly) is returned
+    // as-is.
+    Tensor deref(const Tensor& value) const {
+        auto* producer = desc_->find_scope(value);
+        auto* consumer = active_scope();
+
+        // Consume the value in the active scope through a local cell the
+        // ExecutionRuntime fills from the state context before the scope
+        // executes (a load, registered once per value).
+        auto consume = [this, value, consumer]() -> Tensor {
+            for (auto& load : consumer->loads)
+                if (*load.src_value == *value)
+                    return load.cell;
+
+            Scope cell_scope(*consumer->context);
+            auto cell = ComputationValue<Tensor>::empty(value).name(value.name() + std::string(" (load)"));
+
+            consumer->loads.push_back({
+                value, // src_value
+                cell // cell
+            });
+
+            return cell;
+        };
+
+        // No scope boundary: the value is consumed in the scope that
+        // produced it, or it is not a scope output at all (a state value
+        // the caller reads back, or a weight in a pinned context a graph
+        // may reference directly).
+        if (consumer && producer && consumer == producer)
             return value;
 
-        // Use already saved destination tensor.
-        for (auto& save : scope->saves)
-            if (*save.src == *value)
-                return save.dst;
+        if (producer == nullptr) {
+            // A value that lives in the state context and is consumed
+            // inside a scope still must not be referenced by the scope's
+            // graph: it enters the scope through a local cell the
+            // ExecutionRuntime fills from the state value.
+            if (consumer && desc_->in_state(value))
+                return consume();
 
-        // Create new state cell.
-        Scope state_scope(desc_->context());
-        auto cell = ComputationValue<Tensor>::state(value).name(value.name() + std::string(" (state)"));
-
-        // Add CPY node if host-copies are not used in Runtime.
-        if (!state_scope.runtime().use_host_copy()) {
-            Scope producer_scope(*scope->context);
-            scope->outputs.push_back(Tensor(state_scope.runtime().cpy(*value, *cell), value.shape()));
+            return value;
         }
 
-        scope->saves.push_back({
-            value, // src
-            cell, // dst
-            false // is_feedback
-        });
+        // The value crosses a scope boundary: the producer scope
+        // persists it into its state cell after every execution (a save,
+        // registered once per value).
+        bool saved = false;
+        for (auto& save : producer->saves)
+            if (*save.src == *value && *save.dst_value == *value)
+                saved = true;
+
+        if (!saved)
+            producer->saves.push_back({
+                value, // src
+                value // dst_value
+            });
+
+        if (consumer)
+            return consume();
+
+        // The caller reads the value back: the value's state cell (in the
+        // state context) is the persistent cell the caller holds.
+        auto it = desc_->state_cells.find(*value);
+        if (it != desc_->state_cells.end())
+            return it->second;
+
+        Scope cell_scope(desc_->context());
+        auto cell = ComputationValue<Tensor>::empty(value).name(value.name() + std::string(" (state)"));
+
+        desc_->state_cells[*value] = cell;
 
         return cell;
     }

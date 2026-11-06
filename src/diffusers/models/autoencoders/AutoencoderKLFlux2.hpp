@@ -1,7 +1,6 @@
 #pragma once
 
 #include "nn/Module.hpp"
-#include "ggml/Computation.hpp"
 #include "diffusers/models/autoencoders/vae/DiagonalGaussianDistribution.hpp"
 #include <filesystem>
 
@@ -39,31 +38,6 @@ public:
 
     Tensor decode(Scope& scope, Tensor z);
 
-    //
-    // Tiled variants of decode()/encode(), mirroring diffusers'
-    // tiled_decode()/_tiled_encode(): the input is split into overlapping
-    // tiles (3/4 stride), each tile is run through the full VAE in its
-    // own scope, and the overlaps are blended with linear ramps (a
-    // quarter of the tile size).
-    //
-    // This bounds the live memory of the full-resolution VAE activations
-    // to the tile size regardless of the image size: the tile count is
-    // not bounded by a single context's capacity.
-    //
-    // Returns every tile's computation (row-major) followed by the
-    // computation of the final blended result: the caller can group the
-    // vector into an execution unit (Computation::unit), so the
-    // ExecutionRuntime runs the whole tiled pass as one progress step.
-    //
-    // tile_h/tile_w are the tile sizes in pixels (they must be divisible
-    // by the VAE's scale factor).
-    //
-    std::vector<Computation<Tensor>> decode_tiled(Computation<Tensor> z, int64_t tile_h, int64_t tile_w);
-
-    // As decode_tiled(), for encode(): the final computation is the
-    // blended latent mode (B, latent_channels, H / scale, W / scale).
-    std::vector<Computation<Tensor>> encode_tiled(Computation<Tensor> sample, int64_t tile_h, int64_t tile_w);
-
     Tensor forward(Scope scope, Tensor sample, bool sample_posterior = false);
     
     std::shared_ptr<BatchNorm2d> bn() const;
@@ -83,7 +57,6 @@ public:
 private:
     bool use_quant_conv_;
     bool use_post_quant_conv_;
-    int64_t out_channels_;
     int64_t latent_channels_;
     float batch_norm_eps_;
     std::vector<int64_t> block_out_channels_;

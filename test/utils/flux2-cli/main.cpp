@@ -28,12 +28,12 @@ public:
         if (args_.get(0) == "Flux2SwiGLU") {
             Computation<void> computation({&context});
 
-            auto x = args_.get_one<Tensor>("--x", {computation.desc()->context()});
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
 
             Flux2SwiGLU model;
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, x);
+                return model.forward(scope, *x);
             });
 
             return Computation<Tensor>::all(result);
@@ -47,7 +47,7 @@ public:
             auto mult = args_.get_optional<float>("--mult").value_or(3.0);
             auto inner_dim = args_.get_optional<int64_t>("--inner_dim");
             auto bias = args_.get_optional<bool>("--bias").value_or(false);
-            auto x = args_.get_one<Tensor>("--x", {computation.desc()->context()});
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
 
             Flux2FeedForward model(dim, dim_out, mult, inner_dim, bias);
 
@@ -57,7 +57,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, x);
+                return model.forward(scope, *x);
             });
 
             return Computation<Tensor>::all(result);
@@ -69,7 +69,7 @@ public:
             auto dim = args_.get_one<int64_t>("--dim");
             auto mod_param_sets = args_.get_optional<int64_t>("--mod_param_sets").value_or(2);
             auto bias = args_.get_optional<bool>("--bias").value_or(false);
-            auto temb = args_.get_one<Tensor>("--temb", {computation.desc()->context()});
+            auto temb = args_.get_one<Computation<Tensor>>("--temb", {computation});
 
             Flux2Modulation model(dim, mod_param_sets, bias);
 
@@ -79,7 +79,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, temb);
+                return model.forward(scope, *temb);
             });
 
             return Computation<Tensor>::all(result);
@@ -92,8 +92,8 @@ public:
             auto embedding_dim = args_.get_one<int64_t>("--embedding_dim");
             auto bias = args_.get_optional<bool>("--bias").value_or(false);
             auto guidance_embeds = args_.get_optional<bool>("--guidance_embeds").value_or(true);
-            auto timestep = args_.get_one<Tensor>("--timestep", {computation.desc()->context()});
-            auto guidance = args_.get_optional<Tensor>("--guidance", {computation.desc()->context()});
+            auto timestep = args_.get_one<Computation<Tensor>>("--timestep", {computation});
+            auto guidance = args_.get_optional<Computation<Tensor>>("--guidance", {computation});
 
             Flux2TimestepGuidanceEmbeddings model(in_channels, embedding_dim, bias, guidance_embeds);
 
@@ -103,7 +103,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, timestep, guidance);
+                return model.forward(scope, *timestep, guidance ? std::make_optional(**guidance) : std::nullopt);
             });
 
             return Computation<Tensor>::all(result);
@@ -114,8 +114,8 @@ public:
 
             auto theta = args_.get_one<int64_t>("--theta");
             auto axes_dim = args_.get_many<int64_t>("--axes_dim");
-            auto x = args_.get_one<Tensor>("--x", {computation.desc()->context()});
-            auto position_ids = args_.get_one<Tensor>("--position_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
+            auto position_ids = args_.get_one<Computation<Tensor>>("--position_ids", {computation, Tensor::DType<int32_t>::value});
 
             Flux2PosEmbed model(theta, axes_dim);
 
@@ -125,7 +125,7 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, x, position_ids);
+                return model.forward(scope, *x, *position_ids);
             });
 
             return Computation<Tensor>::all(result);
@@ -145,17 +145,12 @@ public:
             auto eps = args_.get_optional<float>("--eps").value_or(1e-5);
             auto out_dim = args_.get_optional<int64_t>("--out_dim");
             auto elementwise_affine = args_.get_optional<bool>("--elementwise_affine").value_or(true);
-            auto hidden_states = args_.get_one<Tensor>("--hidden_states", {computation.desc()->context()});
-            auto encoder_hidden_states = args_.get_optional<Tensor>("--encoder_hidden_states", {computation.desc()->context()});
-            auto attention_mask = args_.get_optional<Tensor>("--attention_mask", {computation.desc()->context()});
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+            auto encoder_hidden_states = args_.get_optional<Computation<Tensor>>("--encoder_hidden_states", {computation});
+            auto attention_mask = args_.get_optional<Computation<Tensor>>("--attention_mask", {computation});
             auto theta = args_.get_optional<int64_t>("--image_rotary_emb-theta");
             auto axes_dim = args_.get_many<int64_t>("--image_rotary_emb-axes_dim");
-            auto position_ids = args_.get_optional<Tensor>("--image_rotary_emb-position_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
-
-            auto image_rotary_emb = theta && position_ids && !axes_dim.empty() ? std::make_optional(std::make_pair(
-                std::make_shared<Flux2PosEmbed>(*theta, axes_dim),
-                *position_ids
-            )) : std::nullopt;
+            auto position_ids = args_.get_optional<Computation<Tensor>>("--image_rotary_emb-position_ids", {computation, Tensor::DType<int32_t>::value});
 
             Flux2Attention<ScaledDotProductAttention<FlashAttentionOp>> model(
                 query_dim,
@@ -177,7 +172,12 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> std::vector<Tensor> {
-                auto [y1, y2] = model.forward(scope, hidden_states, encoder_hidden_states, attention_mask, image_rotary_emb);
+                auto image_rotary_emb = theta && position_ids && !axes_dim.empty() ? std::make_optional(std::make_pair(
+                    std::make_shared<Flux2PosEmbed>(*theta, axes_dim),
+                    **position_ids
+                )) : std::nullopt;
+
+                auto [y1, y2] = model.forward(scope, *hidden_states, encoder_hidden_states ? std::make_optional(**encoder_hidden_states) : std::nullopt, attention_mask ? std::make_optional(**attention_mask) : std::nullopt, image_rotary_emb);
                 std::vector<Tensor> results;
 
                 results.push_back(y1);
@@ -205,16 +205,11 @@ public:
             auto elementwise_affine = args_.get_optional<bool>("--elementwise_affine").value_or(true);
             auto mlp_ratio = args_.get_optional<float>("--mlp_ratio").value_or(4.0);
             auto mlp_mult_factor = args_.get_optional<int64_t>("--mlp_mult_factor").value_or(2);
-            auto hidden_states = args_.get_one<Tensor>("--hidden_states", {computation.desc()->context()});
-            auto attention_mask = args_.get_optional<Tensor>("--attention_mask", {computation.desc()->context()});
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+            auto attention_mask = args_.get_optional<Computation<Tensor>>("--attention_mask", {computation});
             auto theta = args_.get_optional<int64_t>("--image_rotary_emb-theta");
             auto axes_dim = args_.get_many<int64_t>("--image_rotary_emb-axes_dim");
-            auto position_ids = args_.get_optional<Tensor>("--image_rotary_emb-position_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
-
-            auto image_rotary_emb = theta && position_ids && !axes_dim.empty() ? std::make_optional(std::make_pair(
-                std::make_shared<Flux2PosEmbed>(*theta, axes_dim),
-                *position_ids
-            )) : std::nullopt;
+            auto position_ids = args_.get_optional<Computation<Tensor>>("--image_rotary_emb-position_ids", {computation, Tensor::DType<int32_t>::value});
 
             Flux2ParallelSelfAttention<ScaledDotProductAttention<FlashAttentionOp>> model(
                 query_dim,
@@ -236,7 +231,12 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
-                return model.forward(scope, hidden_states, attention_mask, image_rotary_emb);
+                auto image_rotary_emb = theta && position_ids && !axes_dim.empty() ? std::make_optional(std::make_pair(
+                    std::make_shared<Flux2PosEmbed>(*theta, axes_dim),
+                    **position_ids
+                )) : std::nullopt;
+
+                return model.forward(scope, *hidden_states, attention_mask ? std::make_optional(**attention_mask) : std::nullopt, image_rotary_emb);
             });
 
             return Computation<Tensor>::all(result);
@@ -251,19 +251,14 @@ public:
             auto mlp_ratio = args_.get_optional<float>("--mlp_ratio").value_or(3.0);
             auto eps = args_.get_optional<float>("--eps").value_or(1e-6);
             auto bias = args_.get_optional<bool>("--bias").value_or(false);
-            auto hidden_states = args_.get_one<Tensor>("--hidden_states", {computation.desc()->context()});
-            auto encoder_hidden_states = args_.get_optional<Tensor>("--encoder_hidden_states", {computation.desc()->context()});
-            auto temb_mod = args_.get_one<Tensor>("--temb_mod", {computation.desc()->context()});
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+            auto encoder_hidden_states = args_.get_optional<Computation<Tensor>>("--encoder_hidden_states", {computation});
+            auto temb_mod = args_.get_one<Computation<Tensor>>("--temb_mod", {computation});
             auto split_hidden_states = args_.get_optional<bool>("--split_hidden_states").value_or(false);
             auto text_seq_len = args_.get_optional<int64_t>("--text_seq_len");
             auto theta = args_.get_optional<int64_t>("--image_rotary_emb-theta");
             auto axes_dim = args_.get_many<int64_t>("--image_rotary_emb-axes_dim");
-            auto position_ids = args_.get_optional<Tensor>("--image_rotary_emb-position_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
-
-            auto image_rotary_emb = theta && position_ids && !axes_dim.empty() ? std::make_optional(std::make_pair(
-                std::make_shared<Flux2PosEmbed>(*theta, axes_dim),
-                *position_ids
-            )) : std::nullopt;
+            auto position_ids = args_.get_optional<Computation<Tensor>>("--image_rotary_emb-position_ids", {computation, Tensor::DType<int32_t>::value});
 
             Flux2SingleTransformerBlock<ScaledDotProductAttention<FlashAttentionOp>> model(
                 dim,
@@ -280,11 +275,16 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> std::vector<Tensor> {
+                auto image_rotary_emb = theta && position_ids && !axes_dim.empty() ? std::make_optional(std::make_pair(
+                    std::make_shared<Flux2PosEmbed>(*theta, axes_dim),
+                    **position_ids
+                )) : std::nullopt;
+
                 auto [y1, y2] = model.forward(
                     scope,
-                    hidden_states,
-                    encoder_hidden_states,
-                    temb_mod,
+                    *hidden_states,
+                    encoder_hidden_states ? std::make_optional(**encoder_hidden_states) : std::nullopt,
+                    *temb_mod,
                     image_rotary_emb,
                     split_hidden_states,
                     text_seq_len
@@ -312,18 +312,13 @@ public:
             auto mlp_ratio = args_.get_optional<float>("--mlp_ratio").value_or(3.0);
             auto eps = args_.get_optional<float>("--eps").value_or(1e-6);
             auto bias = args_.get_optional<bool>("--bias").value_or(false);
-            auto hidden_states = args_.get_one<Tensor>("--hidden_states", {computation.desc()->context()});
-            auto encoder_hidden_states = args_.get_one<Tensor>("--encoder_hidden_states", {computation.desc()->context()});
-            auto temb_mod_img = args_.get_one<Tensor>("--temb_mod_img", {computation.desc()->context()});
-            auto temb_mod_txt = args_.get_one<Tensor>("--temb_mod_txt", {computation.desc()->context()});
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+            auto encoder_hidden_states = args_.get_one<Computation<Tensor>>("--encoder_hidden_states", {computation});
+            auto temb_mod_img = args_.get_one<Computation<Tensor>>("--temb_mod_img", {computation});
+            auto temb_mod_txt = args_.get_one<Computation<Tensor>>("--temb_mod_txt", {computation});
             auto theta = args_.get_optional<int64_t>("--image_rotary_emb-theta");
             auto axes_dim = args_.get_many<int64_t>("--image_rotary_emb-axes_dim");
-            auto position_ids = args_.get_optional<Tensor>("--image_rotary_emb-position_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
-
-            auto image_rotary_emb = theta && position_ids && !axes_dim.empty() ? std::make_optional(std::make_pair(
-                std::make_shared<Flux2PosEmbed>(*theta, axes_dim),
-                *position_ids
-            )) : std::nullopt;
+            auto position_ids = args_.get_optional<Computation<Tensor>>("--image_rotary_emb-position_ids", {computation, Tensor::DType<int32_t>::value});
 
             Flux2TransformerBlock<ScaledDotProductAttention<FlashAttentionOp>> model(
                 dim,
@@ -340,12 +335,17 @@ public:
             visitor.rethrow();
 
             auto result = computation.scope([&](Scope scope) -> std::vector<Tensor> {
+                auto image_rotary_emb = theta && position_ids && !axes_dim.empty() ? std::make_optional(std::make_pair(
+                    std::make_shared<Flux2PosEmbed>(*theta, axes_dim),
+                    **position_ids
+                )) : std::nullopt;
+
                 auto [y1, y2] = model.forward(
                     scope,
-                    hidden_states,
-                    encoder_hidden_states,
-                    temb_mod_img,
-                    temb_mod_txt,
+                    *hidden_states,
+                    *encoder_hidden_states,
+                    *temb_mod_img,
+                    *temb_mod_txt,
                     image_rotary_emb
                 );
 
@@ -375,12 +375,12 @@ public:
             config.eps = args_.get_optional<float>("--eps").value_or(config.eps);
             config.guidance_embeds = args_.get_optional<bool>("--guidance_embeds").value_or(config.guidance_embeds);
 
-            auto hidden_states = args_.get_one<Tensor>("--hidden_states", {computation.desc()->context()});
-            auto encoder_hidden_states = args_.get_one<Tensor>("--encoder_hidden_states", {computation.desc()->context()});
-            auto timestep = args_.get_one<Tensor>("--timestep", {computation.desc()->context()});
-            auto img_ids = args_.get_one<Tensor>("--img_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
-            auto txt_ids = args_.get_one<Tensor>("--txt_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
-            auto guidance = args_.get_optional<Tensor>("--guidance", {computation.desc()->context()});
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+            auto encoder_hidden_states = args_.get_one<Computation<Tensor>>("--encoder_hidden_states", {computation});
+            auto timestep = args_.get_one<Computation<Tensor>>("--timestep", {computation});
+            auto img_ids = args_.get_one<Computation<Tensor>>("--img_ids", {computation, Tensor::DType<int32_t>::value});
+            auto txt_ids = args_.get_one<Computation<Tensor>>("--txt_ids", {computation, Tensor::DType<int32_t>::value});
+            auto guidance = args_.get_optional<Computation<Tensor>>("--guidance", {computation});
             auto num_ref_tokens = args_.get_optional<int64_t>("--num_ref_tokens").value_or(0);
             auto ref_fixed_timestep = args_.get_optional<float>("--ref_fixed_timestep").value_or(0.0f);
 
@@ -397,12 +397,12 @@ public:
             auto result = computation.scope([&](Scope scope) -> Tensor {
                 return model.forward(
                     scope,
-                    hidden_states,
-                    encoder_hidden_states,
-                    timestep,
-                    img_ids,
-                    txt_ids,
-                    guidance,
+                    *hidden_states,
+                    *encoder_hidden_states,
+                    *timestep,
+                    *img_ids,
+                    *txt_ids,
+                    guidance ? std::make_optional(**guidance) : std::nullopt,
                     //std::nullopt,   // kv_cache
                     //std::nullopt,   // kv_cache_mode
                     num_ref_tokens,
@@ -418,29 +418,29 @@ public:
             args_.get(0) == "Flux2KleinPipeline_patchify_latents" ||
             args_.get(0) == "Flux2KleinPipeline_unpatchify_latents") {
             Computation<void> computation({&context});
-            auto latents = args_.get_one<Tensor>("--latents", {computation.desc()->context()});
+            auto latents = args_.get_one<Computation<Tensor>>("--latents", {computation});
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
                 if (args_.get(0) == "Flux2KleinPipeline_pack_latents")
-                    return Flux2KleinPipeline::pack_latents(latents);
+                    return Flux2KleinPipeline::pack_latents(*latents);
                 
                 if (args_.get(0) == "Flux2KleinPipeline_unpack_latents")
                     return Flux2KleinPipeline::unpack_latents(
-                        latents,
+                        *latents,
                         args_.get_one<int>("--packed_h"),
                         args_.get_one<int>("--packed_w")
                     );
                 
                 if (args_.get(0) == "Flux2KleinPipeline_patchify_latents")
                     return Flux2KleinPipeline::patchify_latents(
-                        latents,
+                        *latents,
                         args_.get_one<int>("--channels"),
                         args_.get_one<int>("--packed_h"),
                         args_.get_one<int>("--packed_w")
                     );
 
                 return Flux2KleinPipeline::unpatchify_latents(
-                    latents,
+                    *latents,
                     args_.get_one<int>("--channels"),
                     args_.get_one<int>("--packed_h"),
                     args_.get_one<int>("--packed_w")
@@ -540,13 +540,13 @@ public:
                 std::move(transformer),
                 std::move(vae),
                 std::move(text_encoder),
-                std::move(tokenizer)
+                std::move(tokenizer),
+                computation
             );
 
             if (args_.get(0) == "Flux2KleinPipeline_vae_encode") {
                 auto batch = args_.get_one<int>("--batch");
                 auto images = args_.get_many<Image>("--images");
-                auto tile_size = args_.get_optional<int>("--encode_tile_size").value_or(0);
 
                 // Mirrors the condition-image preprocessing in the Python
                 // pipeline's __call__: resize to the target area and crop
@@ -554,7 +554,7 @@ public:
                 for (auto& image : images)
                     image = Flux2KleinPipeline::preprocess_reference_image(image, pipeline.vae_scale_factor() * 2);
 
-                auto image_latents = pipeline.encode_images(computation, images, batch, tile_size);
+                auto image_latents = pipeline.encode_images(computation, images, batch);
 
                 if (!image_latents)
                     throw std::runtime_error("Flux2KleinPipeline_vae_encode: expected at least one image");
@@ -578,13 +578,13 @@ public:
                 auto batch = args_.get_one<int>("--batch");
                 auto timestep = args_.get_one<float>("--timestep");
                 auto dt = args_.get_one<float>("--dt");
-                auto init_latents = args_.get_one<Tensor>("--init_latents", {computation.desc()->context()});
-                auto prompt_embeds = args_.get_one<Tensor>("--prompt_embeds", {computation.desc()->context()});
-                auto img_ids = args_.get_one<Tensor>("--img_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
-                auto txt_ids = args_.get_one<Tensor>("--txt_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
+                auto init_latents = args_.get_one<Computation<Tensor>>("--init_latents", {computation});
+                auto prompt_embeds = args_.get_one<Computation<Tensor>>("--prompt_embeds", {computation});
+                auto img_ids = args_.get_one<Computation<Tensor>>("--img_ids", {computation, Tensor::DType<int32_t>::value});
+                auto txt_ids = args_.get_one<Computation<Tensor>>("--txt_ids", {computation, Tensor::DType<int32_t>::value});
 
-                auto image_latents = args_.get_optional<Tensor>("--image_latents", {computation.desc()->context()});
-                auto image_latent_ids = args_.get_optional<Tensor>("--image_latent_ids", {computation.desc()->context(), Tensor::DType<int32_t>::value});
+                auto image_latents = args_.get_optional<Computation<Tensor>>("--image_latents", {computation});
+                auto image_latent_ids = args_.get_optional<Computation<Tensor>>("--image_latent_ids", {computation, Tensor::DType<int32_t>::value});
 
                 auto denoised = computation.scope([&](Scope scope) -> Tensor {
                     auto timestep_tensor = scope.context().create<float>({batch}, [batch, timestep](std::mt19937&) {
@@ -597,12 +597,12 @@ public:
 
                     return pipeline.denoise(
                         scope,
-                        init_latents,
-                        prompt_embeds,
-                        img_ids,
-                        txt_ids,
-                        image_latents,
-                        image_latent_ids,
+                        *init_latents,
+                        *prompt_embeds,
+                        *img_ids,
+                        *txt_ids,
+                        image_latents ? std::make_optional(**image_latents) : std::nullopt,
+                        image_latent_ids ? std::make_optional(**image_latent_ids) : std::nullopt,
                         timestep_tensor,
                         dt_tensor);
                 });
@@ -613,10 +613,9 @@ public:
             if (args_.get(0) == "Flux2KleinPipeline_vae_decode") {
                 auto packed_h = args_.get_one<int>("--packed_h");
                 auto packed_w = args_.get_one<int>("--packed_w");
-                auto latents = args_.get_one<Tensor>("--latents", {computation.desc()->context()});
-                auto tile_size = args_.get_optional<int>("--decode_tile_size").value_or(0);
+                auto latents = args_.get_one<Computation<Tensor>>("--latents", {computation});
 
-                auto result = pipeline.decode(Computation<Tensor>(latents, computation.desc()), packed_h, packed_w, tile_size);
+                auto result = pipeline.decode(latents, packed_h, packed_w);
 
                 return Computation<Tensor>::all(result);
             }
@@ -629,15 +628,13 @@ public:
                 options.width = args_.get_one<int>("--width");
                 options.num_inference_steps = args_.get_one<int>("--num_inference_steps");
                 options.max_sequence_length = args_.get_one<int>("--max_sequence_length");
-                options.decode_tile_size = args_.get_optional<int>("--decode_tile_size").value_or(options.decode_tile_size);
-                options.encode_tile_size = args_.get_optional<int>("--encode_tile_size").value_or(options.encode_tile_size);
                 if (auto init_latents = args_.get_optional<std::string>("--init_latents"))
                     options.init_latents = std::move(
                         ArgumentParser::parser<Tensor>::TensorParser("--init_latents", *init_latents).parse().second);
 
                 // The raw decoded values are converted to RGB images on the
                 // CPU side in run() (Computation<Image> is not supported).
-                return Computation<Tensor>::all(pipeline(context, context, context, std::move(options)));
+                return Computation<Tensor>::all(pipeline(std::move(options)));
             }
 
             throw std::runtime_error("Unknown command: " + args_.get(0));
@@ -656,11 +653,11 @@ public:
     // Flux2KleinPipeline_call returns the raw decoded values (B, 3, H, W).
     // Computation<Image> is not supported, so the conversion to RGB images
     // (H, W, 3) is performed on the CPU side after execution.
-    virtual int run(Backend& backend, Computation<std::vector<Tensor>> computation, ShardingRuntime* sharding = nullptr) override {
+    virtual int run(const std::vector<std::pair<Context*, Backend*>>& backends, Computation<std::vector<Tensor>> computation, ShardingRuntime* sharding = nullptr) override {
         if (args_.get(0) == "Flux2KleinPipeline_call") {
             std::mt19937 rng;
             //ProgressBar progress("Testing");
-            auto results = ExecutionRuntime::Default.run(backend, rng, computation, sharding);
+            auto results = ExecutionRuntime::Default.run(backends, rng, computation, sharding);
 
             if (results.size() != 1)
                 throw std::runtime_error("Flux2KleinPipeline_call: expected exactly one result tensor");
@@ -686,7 +683,7 @@ public:
             return EXIT_SUCCESS;
         }
 
-        return TestCLI::run(backend, computation, sharding);
+        return TestCLI::run(backends, computation, sharding);
     }
 
 };
