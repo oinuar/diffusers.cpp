@@ -665,6 +665,28 @@ public:
         return traced("get_rows", {ai, bi}, std::move(cands), out_rank_of(out_ne), out_ne, out);
     }
 
+    ggml_tensor* set_rows(ggml_tensor* a, ggml_tensor* b, ggml_tensor* c) override {
+        // GGML_OP_SET_ROWS (the meta's handle_set_rows): b (the source
+        // rows) must not be sharded along axis 1, c (the row indices)
+        // must be MIRRORED, and b's split state must equal a's (the
+        // target buffer) -- so a and b are both replicated, or both
+        // sharded identically along axis 0 (each device sets the column
+        // slice of its local rows). The result is a view of a, so the
+        // output keeps a's shape.
+        ggml_tensor* out = parent_.set_rows(a, b, c);
+        const int ai = get_id(a);
+        const int bi = get_id(b);
+        const int ci = get_id(c);
+        const int64_t out_ne[4] = {nodes_[ai].ne[0], nodes_[ai].ne[1], nodes_[ai].ne[2], nodes_[ai].ne[3]};
+        std::vector<Candidate> cands = {
+            {Dist::replicated(), {Dist::replicated(), Dist::replicated(), Dist::replicated()}},
+            {Dist::shard(0), {Dist::shard(0), Dist::replicated(), Dist::shard(0)}},
+        };
+        // ggml's src order: src[0] = b (source), src[1] = c (indices),
+        // src[2] = a (target).
+        return traced("set_rows", {bi, ci, ai}, std::move(cands), out_rank_of(out_ne), out_ne, out);
+    }
+
     ggml_tensor* norm(ggml_tensor* a, float eps) override { return per_row_op("norm", parent_.norm(a, eps), a); }
     ggml_tensor* rms_norm(ggml_tensor* a, float eps) override { return per_row_op("rms_norm", parent_.rms_norm(a, eps), a); }
 

@@ -96,11 +96,15 @@ std::optional<T> ArgumentParser::get_optional(std::string_view option, Parser pa
 
 template <typename T, class Parser>
 std::vector<T> ArgumentParser::get_many(std::string_view option, Parser parser) const {
-    auto [start, end] = get(option);
+    const std::string key(option);
     std::vector<T> result;
 
-    for (auto it = start; it != end; ++it)
-        result.emplace_back(parser(it->first, it->second));
+    // Scan all occurrences, not just the first contiguous run: the
+    // occurrences may be interleaved with other options (e.g. repeated
+    // --indices / --source pairs).
+    for (const auto& [key_, value] : options_)
+        if (key_ == key)
+            result.emplace_back(parser(key_, value));
 
     return std::move(result);
 }

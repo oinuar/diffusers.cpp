@@ -228,6 +228,43 @@ public:
             return Computation<Tensor>::all(result);
         }
 
+        if (args_.get(0) == "index_select") {
+            Computation<void> computation({&context});
+            auto self = args_.get_one<Computation<Tensor>>("--this", {computation});
+            auto dim = args_.get_one<int64_t>("--dim");
+            auto indices = args_.get_one<Computation<Tensor>>("--indices", {computation, Tensor::DType<int32_t>::value});
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return (*self).index_select(dim, *indices);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "index_copy") {
+            Computation<void> computation({&context});
+            auto self = args_.get_one<Computation<Tensor>>("--this", {computation});
+            auto dim = args_.get_one<int64_t>("--dim");
+            // Repeated --indices / --source pairs scatter into the same
+            // buffer in one graph (the packed-sequence pattern).
+            auto indices_list = args_.get_many<Computation<Tensor>>("--indices", {computation, Tensor::DType<int32_t>::value});
+            auto source_list = args_.get_many<Computation<Tensor>>("--source", {computation});
+
+            if (indices_list.size() != source_list.size() || indices_list.empty())
+                throw std::runtime_error("index_copy: --indices and --source must be given the same number of times (at least once)");
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                Tensor buffer = *self;
+
+                for (size_t i = 0; i < source_list.size(); ++i)
+                    buffer = buffer.index_copy(dim, *indices_list[i], *source_list[i]);
+
+                return buffer;
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
         if (args_.get(0) == "chunk") {
             Computation<void> computation({&context});
             auto self = args_.get_one<Computation<Tensor>>("--this", {computation});

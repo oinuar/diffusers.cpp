@@ -319,6 +319,11 @@ public:
         ggml_tensor* a,
         ggml_tensor* b) override;
 
+    ggml_tensor* set_rows(
+        ggml_tensor* a,
+        ggml_tensor* b,
+        ggml_tensor* c) override;
+
     ggml_tensor* norm(
         ggml_tensor* a,
         float eps) override;

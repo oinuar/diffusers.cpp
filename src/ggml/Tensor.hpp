@@ -352,6 +352,49 @@ public:
      */
     Tensor pad(const std::vector<int64_t>& pad, const std::string& mode = "constant", float value = 0.0f) const;
 
+    /** @brief Selects slices along `dim` at the positions of `indices`,
+     *  mirroring torch.index_select.
+     *
+     * `indices` must be a 1-D integer tensor (any integer dtype is
+     * accepted); the result has self's shape with `dim` replaced by
+     * `indices.shape[0]`. Repeated and out-of-order indices are
+     * supported. The result keeps self's dtype.
+     *
+     * The selection is a graph of the existing reshape /
+     * GGML_OP_GET_ROWS / (cast) ops, so the op works through the meta
+     * backend and in Computation<Tensor> graphs; `indices` may be a
+     * computed (non-leaf) tensor.
+     */
+    Tensor index_select(int64_t dim, const Tensor& indices) const;
+
+    /** @brief Copies `source` into this tensor's slices at `indices`
+     *  along `dim`, mirroring torch.Tensor.index_copy_ (the graph form:
+     *  returns the updated buffer instead of mutating in place).
+     *
+     * For every position k of `indices`, the buffer slice at
+     * `indices[k]` is replaced by the k-th slice of `source`. `source`
+     * must have this tensor's shape with `dim` replaced by
+     * `indices.shape[0]`. Untouched slices keep the buffer value.
+     * `indices` must be a 1-D integer tensor with values in [0, extent
+     * of dim); the buffer must be a floating-point tensor.
+     *
+     * Repeated indices write in order (the later write wins), like
+     * torch.index_copy_: the op builds one GGML_OP_SET_ROWS per index
+     * (chained so the graph executes the writes in order) for up to 512
+     * indices, and a single parallel SET_ROWS for larger scatters. The
+     * parallel form is correct for non-repeated indices (the packed-
+     * sequence pattern: disjoint video / audio / text ranges); repeated
+     * indices in a scatter of more than 512 rows are not supported.
+     *
+     * The op is a graph of the existing permute / reshape /
+     * GGML_OP_SET_ROWS ops (the set_rows result is a view of the
+     * buffer), so it works through the meta backend and in
+     * Computation<Tensor> graphs, and multiple index_copy calls into
+     * the same buffer compose: each runs in graph order after the
+     * previous one.
+     */
+    Tensor index_copy(int64_t dim, const Tensor& indices, const Tensor& source) const;
+
     /** @brief Chunks a tensor into `n` roughly equal pieces along dimension `dim`. */
     std::vector<Tensor> chunk(int n, int64_t dim = 0) const;
 

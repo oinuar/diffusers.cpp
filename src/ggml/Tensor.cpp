@@ -1000,6 +1000,212 @@ Tensor Tensor::pad(const std::vector<int64_t>& pad, const std::string& mode, flo
     return result;
 }
 
+// index_select / index_copy: ggml's GGML_OP_GET_ROWS / GGML_OP_SET_ROWS
+// select / replace the rows of a 2-D matrix (the ggml ne[1] axis) with a
+// 1-D I32 index tensor. Both ops are reshaped around those row ops: the
+// selected / copied dimension is permuted to the leading (row) position,
+// the remaining dimensions are flattened to the matrix columns, and the
+// layout is restored afterwards. The index values are read by the op at
+// execution time, so the index tensor may be a computed graph value.
+
+namespace {
+
+bool is_index_selectable(ggml_type type) {
+    // The get_rows / set_rows CPU kernels support F16 / BF16 / F32.
+    return type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_F32;
+}
+
+// The largest number of indices for which index_copy uses the sequential
+// per-row construction (see index_copy). The sequential form is fully
+// deterministic for repeated indices; the parallel form it falls back to
+// requires non-repeated indices.
+constexpr int64_t kMaxSequentialScatterRows = 512;
+
+}
+
+Tensor Tensor::index_select(int64_t dim, const Tensor& indices) const {
+    throw_if_not_valid();
+
+    if (!indices)
+        throw std::invalid_argument("index_select(): indices must be a valid tensor");
+
+    const int64_t rank = ndim();
+
+    if (rank == 0)
+        throw std::invalid_argument("index_select(): cannot select from a scalar tensor");
+
+    const int64_t d = normalize_dim("index_select()", dim, rank);
+
+    if (indices.ndim() != 1)
+        throw std::invalid_argument("index_select(): indices must be a 1-D tensor, got " + indices.shape().to_string());
+
+    if (!is_index_selectable(dtype()))
+        throw std::invalid_argument("index_select(): the tensor must be F16, BF16, or F32, got " + std::string(ggml_type_name(dtype())));
+
+    // ggml_get_rows takes I32 row indices.
+    Tensor idx = indices;
+
+    if (idx.dtype() != Tensor::DType<int32_t>::value)
+        idx = Tensor(Scope::runtime().cast(*idx, Tensor::DType<int32_t>::value), idx.shape());
+
+    const int64_t n_idx = idx.numel();
+
+    // Move the selected dimension to the front (the row axis), flatten
+    // the rest into the matrix columns.
+    Tensor x = *this;
+
+    if (d != 0) {
+        Shape order(rank);
+
+        for (int64_t i = 0; i < rank; ++i)
+            order[i] = (i == 0) ? d : (i <= d) ? i - 1 : i;   // [d, 0, 1, ..., d-1, d+1, ..., r-1]
+
+        x = permute(order);
+    }
+
+    int64_t cols = 1;
+
+    for (int64_t i = 1; i < rank; ++i)
+        cols *= x.shape()[i];
+
+    Tensor x2 = x.reshape(Shape{x.shape()[0], cols});
+
+    // get_rows(x2, idx): torch (n_idx, cols).
+    Tensor gathered = Tensor(Scope::runtime().get_rows(*x2, *idx), Shape{n_idx, cols});
+
+    // ggml_get_rows always returns F32 for floating-point input; cast
+    // back to keep the input's dtype (like torch).
+    if (gathered.dtype() != dtype())
+        gathered = Tensor(Scope::runtime().cast(*gathered, dtype()), gathered.shape());
+
+    // Restore the dimension order: (n_idx, d_0, ..., d_{d-1}, d_{d+1}, ...)
+    // -> (d_0, ..., d_{d-1}, n_idx, d_{d+1}, ...).
+    Shape result_shape = shape();
+    result_shape[d] = n_idx;
+
+    if (rank == 1)
+        return gathered.reshape(result_shape);
+
+    Shape restored = x.shape();   // (d_d, d_0, ..., d_{d-1}, d_{d+1}, ...)
+    restored[0] = n_idx;
+
+    // Move the leading (selected) dimension back to position d.
+    Shape inv(rank);
+
+    for (int64_t i = 0; i < rank; ++i)
+        inv[i] = (i < d) ? i + 1 : (i == d) ? 0 : i;
+
+    return gathered.reshape(restored).permute(inv);
+}
+
+Tensor Tensor::index_copy(int64_t dim, const Tensor& indices, const Tensor& source) const {
+    throw_if_not_valid();
+
+    if (!indices)
+        throw std::invalid_argument("index_copy(): indices must be a valid tensor");
+
+    if (!source)
+        throw std::invalid_argument("index_copy(): source must be a valid tensor");
+
+    const int64_t rank = ndim();
+
+    if (rank == 0)
+        throw std::invalid_argument("index_copy(): cannot copy into a scalar tensor");
+
+    const int64_t d = normalize_dim("index_copy()", dim, rank);
+
+    if (indices.ndim() != 1)
+        throw std::invalid_argument("index_copy(): indices must be a 1-D tensor, got " + indices.shape().to_string());
+
+    if (!is_index_selectable(dtype()))
+        throw std::invalid_argument("index_copy(): the buffer must be F16, BF16, or F32, got " + std::string(ggml_type_name(dtype())));
+
+    // ggml_set_rows takes I32 (or I64) row indices.
+    Tensor idx = indices;
+
+    if (idx.dtype() != Tensor::DType<int32_t>::value)
+        idx = Tensor(Scope::runtime().cast(*idx, Tensor::DType<int32_t>::value), idx.shape());
+
+    const int64_t n_idx = idx.numel();
+
+    // The source must have the buffer's shape with dim replaced by the
+    // number of indices.
+    Shape expected = shape();
+    expected[d] = n_idx;
+
+    if (source.shape() != expected)
+        throw std::invalid_argument(
+            "index_copy(): the source shape " + source.shape().to_string() + " does not match the buffer shape " +
+            shape().to_string() + " with dimension " + std::to_string(d) + " replaced by " + std::to_string(n_idx));
+
+    // Move the copied dimension to the front (the row axis), flatten the
+    // rest into the matrix columns.
+    Tensor buf = *this;
+    Tensor src = source;
+
+    if (d != 0) {
+        Shape order(rank);
+
+        for (int64_t i = 0; i < rank; ++i)
+            order[i] = (i == 0) ? d : (i <= d) ? i - 1 : i;   // [d, 0, 1, ..., d-1, d+1, ..., r-1]
+
+        buf = buf.permute(order);
+        src = src.permute(order);
+    }
+
+    int64_t cols = 1;
+
+    for (int64_t i = 1; i < rank; ++i)
+        cols *= buf.shape()[i];
+
+    Tensor buf2 = buf.reshape(Shape{buf.shape()[0], cols});
+    Tensor src2 = src.reshape(Shape{n_idx, cols});
+
+    // ggml_set_rows takes F32 or F16 source rows; any other source dtype
+    // (e.g. BF16) is lifted to F32 (the kernel converts the rows to the
+    // buffer's dtype when it writes them).
+    if (src2.dtype() != GGML_TYPE_F32 && src2.dtype() != GGML_TYPE_F16)
+        src2 = Tensor(Scope::runtime().cast(*src2, GGML_TYPE_F32), src2.shape());
+
+    // ggml's set_rows kernel parallelizes over the source rows: each
+    // thread copies the rows in its range into the target in one pass, so
+    // two source rows that carry the same (repeated) index race against
+    // each other and the winner is not the later write. Small scatters
+    // therefore use a fully deterministic sequential construction: one
+    // set_rows per index, each targeting the previous result (a view of
+    // the same buffer), so the graph executes the writes in order and a
+    // repeated index is overwritten by the later write, exactly like
+    // torch.index_copy_. Larger scatters use a single parallel set_rows:
+    // O(1) graph nodes, correct for non-repeated indices (the pattern the
+    // packed sequences use: disjoint video / audio / text ranges).
+    Tensor updated;
+
+    if (n_idx <= kMaxSequentialScatterRows) {
+        updated = buf2;
+
+        for (int64_t k = 0; k < n_idx; ++k)
+            updated = Tensor(
+                Scope::runtime().set_rows(*updated, *src2.narrow(0, k, 1), *idx.narrow(0, k, 1)),
+                buf2.shape());
+    } else {
+        updated = Tensor(Scope::runtime().set_rows(*buf2, *src2, *idx), buf2.shape());
+    }
+
+    // Restore the dimension order: (d_d, cols) -> (d_d, d_0, ...,
+    // d_{d-1}, d_{d+1}, ...) -> (d_0, ..., d_{d-1}, d_d, d_{d+1}, ...).
+    Shape restored = buf.shape();
+
+    if (rank == 1)
+        return updated.reshape(restored);
+
+    Shape inv(rank);
+
+    for (int64_t i = 0; i < rank; ++i)
+        inv[i] = (i < d) ? i + 1 : (i == d) ? 0 : i;
+
+    return updated.reshape(restored).permute(inv);
+}
+
 Tensor Tensor::sum(int64_t dim, bool keepdim) const {
     throw_if_not_valid();
 

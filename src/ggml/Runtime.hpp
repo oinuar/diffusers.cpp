@@ -273,6 +273,15 @@ public:
         ggml_tensor* a,
         ggml_tensor* b) = 0;
 
+    // ggml_set_rows: a is the target buffer (contiguous rows), b the
+    // source rows (F32 or F16, one row per index), c the row indices
+    // (I32 or I64): a[c[k]] = b[k], later k overwriting earlier. The
+    // result is a view of a (an in-place graph mutation).
+    virtual ggml_tensor* set_rows(
+        ggml_tensor* a,
+        ggml_tensor* b,
+        ggml_tensor* c) = 0;
+
     virtual ggml_tensor* norm(
         ggml_tensor* a,
         float eps) = 0;

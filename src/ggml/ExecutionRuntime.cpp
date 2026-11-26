@@ -849,6 +849,14 @@ ggml_tensor* ExecutionRuntime::get_rows(
     return ggml_get_rows(*Scope::context(), a, b);
 }
 
+ggml_tensor* ExecutionRuntime::set_rows(
+    ggml_tensor* a,
+    ggml_tensor* b,
+    ggml_tensor* c)
+{
+    return ggml_set_rows(*Scope::context(), a, b, c);
+}
+
 ggml_tensor* ExecutionRuntime::norm(
     ggml_tensor* a,
     float eps) 
