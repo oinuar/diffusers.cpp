@@ -6,6 +6,9 @@
 #include <string_view>
 #include <vector>
 #include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include "./ArgumentParser.hpp"
 #include "ggml/Tensor.hpp"
 #include "ggml/Computation.hpp"
@@ -292,6 +295,29 @@ public:
         }
     };
 };
+namespace {
+
+// If the value is the path of an existing regular file, the file's
+// content (the tensor literal) is returned; otherwise the value
+// itself.
+std::string file_or_value(const std::string& value) {
+    std::error_code ec;
+
+    if (!std::filesystem::is_regular_file(value, ec))
+        return value;
+
+    std::ifstream file(value);
+
+    if (!file)
+        throw std::runtime_error("Failed to open tensor file: " + value);
+
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+
+    return buffer.str();
+}
+
+}
 
 // Parses a tensor into the computation's state context and returns it as a
 // computation value. The state value enters any scope body through its
@@ -306,11 +332,17 @@ struct ArgumentParser::parser<Computation<Tensor>> {
     }
 
     Computation<Tensor> operator ()(const std::string& option, const std::string& value) const {
-        ArgumentParser::parser<Tensor>::TensorParser parser(option, value, dtype_);
+        // A file path: the tensor literal is read from the file (an
+        // inline value is bounded by the OS per-argument length limit),
+        // the same way the CreateParametersVisitor reads --param values.
+        // The string outlives the parser: its TensorParser holds the
+        // literal as a string_view.
+        const std::string text = file_or_value(value);
+
+        ArgumentParser::parser<Tensor>::TensorParser parser(option, text, dtype_);
 
         try {
             auto [shape, data] = parser.parse();
-
             Scope scope(computation_.desc()->context());
             auto tensor = ArgumentParser::parser<Tensor>::create(scope.context(), shape, std::move(data), dtype_);
 
