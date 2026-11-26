@@ -9,7 +9,7 @@
 ## Build & test
 
 ```bash
-cmake --build build -j8                                   # build dir pre-configured
-ctest --test-dir build -j8 --output-on-failure -R <regex> # one ctest entry per python test case
-ctest --test-dir build -j8 --output-on-failure            # full suite (~3 min)
+cmake --build build -j16                                  # build dir pre-configured
+ctest --test-dir build -j16 --output-on-failure -R <regex> # one ctest entry per python test case
+ctest --test-dir build -j16 --output-on-failure            # full suite (~3 min)
 ```
