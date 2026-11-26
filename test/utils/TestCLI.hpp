@@ -14,6 +14,8 @@
 #include "./ArgumentParser.hpp"
 #include <iostream>
 #include <fstream>
+#include <iomanip>
+#include <limits>
 #include <sstream>
 #include <cstddef>
 #include <cstring>
@@ -625,6 +627,10 @@ public:
         std::mt19937 rng;
         auto results = ExecutionRuntime::Default.run(backends, rng, computation, sharding);
 
+        // Round-trip precision: the tests parse the printed floats back
+        // with full precision, so print enough digits for an exact
+        // round-trip (the exact decimal of the double of an fp32 value).
+        std::cout << std::setprecision(std::numeric_limits<double>::max_digits10);
         for (auto& tensor : results) {
             switch (tensor.dtype()) {
             case Tensor::DType<float>::value:
@@ -652,6 +658,34 @@ public:
             {
                 auto data = ExecutionRuntime::Default.read<int32_t>(tensor);
                 print_tensor_like(data, tensor.shape());
+                break;
+            }
+
+            case Tensor::DType<ggml_fp16_t>::value:
+            {
+                auto data = ExecutionRuntime::Default.read<ggml_fp16_t>(tensor);
+
+                // The upcast to float is exact; printing in float keeps the
+                // values bit-identical to the fp16 storage.
+                std::vector<float> floats(data.size());
+
+                for (size_t i = 0; i < data.size(); ++i)
+                    floats[i] = ggml_fp16_to_fp32(data[i]);
+
+                print_tensor_like(floats, tensor.shape());
+                break;
+            }
+
+            case Tensor::DType<ggml_bf16_t>::value:
+            {
+                auto data = ExecutionRuntime::Default.read<ggml_bf16_t>(tensor);
+
+                std::vector<float> floats(data.size());
+
+                for (size_t i = 0; i < data.size(); ++i)
+                    floats[i] = ggml_bf16_to_fp32(data[i]);
+
+                print_tensor_like(floats, tensor.shape());
                 break;
             }
 

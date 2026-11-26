@@ -249,6 +249,13 @@ if(DIFFUSERS_BUILD_TESTS)
     target_include_directories(test-flux2-cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(test-flux2-cli PRIVATE diffusers)
 
+    add_executable(test-minimax-h3-cli
+        test/utils/minimax-h3-cli/main.cpp
+    )
+
+    target_include_directories(test-minimax-h3-cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test-minimax-h3-cli PRIVATE diffusers)
+
     # Generate an individual ctest entry for each Python test
     file(
         GLOB_RECURSE TEST_FILES
@@ -281,6 +288,18 @@ if(DIFFUSERS_BUILD_TESTS)
             set(CLI_TARGET test-qwen3-cli)
         elseif(TEST_FILE MATCHES "^src/transformers/models/qwen3/")
             set(CLI_TARGET test-qwen3-cli)
+        elseif(TEST_FILE MATCHES "^src/transformers/models/qwen3_vl/")
+            set(CLI_TARGET test-minimax-h3-cli)
+        elseif(TEST_FILE MATCHES "^src/diffusers/models/transformers/minimax_h3/")
+            set(CLI_TARGET test-minimax-h3-cli)
+        elseif(TEST_FILE MATCHES "^src/diffusers/models/autoencoders/minimax_h3_audio/")
+            set(CLI_TARGET test-minimax-h3-cli)
+        elseif(TEST_FILE MATCHES "^src/diffusers/models/autoencoders/minimax_h3/")
+            set(CLI_TARGET test-minimax-h3-cli)
+        elseif(TEST_FILE MATCHES "^src/diffusers/schedulers/scheduling_minimax_h3/")
+            set(CLI_TARGET test-minimax-h3-cli)
+        elseif(TEST_FILE MATCHES "^src/diffusers/pipelines/minimax_h3/")
+            set(CLI_TARGET test-minimax-h3-cli)
         elseif(TEST_FILE MATCHES "^src/diffusers/")
             set(CLI_TARGET test-diffusers-cli)
         else()

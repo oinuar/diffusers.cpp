@@ -64,6 +64,31 @@ struct ArgumentParser::parser<Tensor> {
                 return std::vector<int8_t>(data.begin(), data.end());
             });
             break;
+        case Tensor::DType<ggml_fp16_t>::value:
+            tensor = context.create<ggml_fp16_t>(shape, [data = std::move(data)](std::mt19937&) {
+                std::vector<ggml_fp16_t> values(data.size());
+
+                // ggml's own conversion (round-to-nearest-even), the same
+                // as the runtime's cast kernels and PyTorch's CPU casts.
+                for (size_t i = 0; i < data.size(); ++i)
+                    values[i] = ggml_fp32_to_fp16(data[i]);
+
+                return values;
+            });
+            break;
+
+        case Tensor::DType<ggml_bf16_t>::value:
+            tensor = context.create<ggml_bf16_t>(shape, [data = std::move(data)](std::mt19937&) {
+                std::vector<ggml_bf16_t> values(data.size());
+
+                // ggml's own conversion (round-to-nearest-even), the same
+                // as the runtime's cast kernels and PyTorch's CPU casts.
+                for (size_t i = 0; i < data.size(); ++i)
+                    values[i] = ggml_fp32_to_bf16(data[i]);
+
+                return values;
+            });
+            break;
 
         default:
             tensor = context.create<float>(shape, [data = std::move(data)](std::mt19937&) {

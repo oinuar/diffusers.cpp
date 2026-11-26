@@ -586,6 +586,11 @@ struct Tensor::DType<ggml_fp16_t> {
 };
 
 template<>
+struct Tensor::DType<ggml_bf16_t> {
+    static constexpr ggml_type value = GGML_TYPE_BF16;
+};
+
+template<>
 struct Tensor::DType<int64_t> {
     static constexpr ggml_type value = GGML_TYPE_I64;
 };
