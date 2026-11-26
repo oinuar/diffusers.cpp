@@ -334,6 +334,20 @@ public:
         int n_batch,
         int n_channels_out) override;
 
+    ggml_tensor * conv_1d(
+        ggml_tensor* a,
+        ggml_tensor* b,
+        int s0,
+        int p0,
+        int d0) override;
+
+    ggml_tensor * conv_transpose_1d(
+        ggml_tensor* a,
+        ggml_tensor* b,
+        int s0,
+        int p0,
+        int d0) override;
+
     ggml_tensor* get_rows(
         ggml_tensor* a,
         ggml_tensor* b) override;

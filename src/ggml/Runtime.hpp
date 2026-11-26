@@ -290,6 +290,28 @@ public:
         int n_batch,
         int n_channels_out) = 0;
 
+    // ggml_conv_1d: a is the kernel [K, IC, OC] (the checkpoint's
+    // (OC, IC, K) tensor), b the input [L, IC] (a matrix);
+    // out = [L', OC, 1] with L' = (L + 2*p - d*(K - 1) - 1)/s + 1.
+    virtual ggml_tensor * conv_1d(
+        ggml_tensor* a,
+        ggml_tensor* b,
+        int s0,
+        int p0,
+        int d0) = 0;
+
+    // ggml_conv_transpose_1d: a is the kernel [K, OC, IC] (the
+    // checkpoint's (IC, OC, K) tensor), b the input [L, IC] (a matrix);
+    // out = [L', OC, 1, 1] with L' = (L - 1)*s - 2*p + d*(K - 1) + 1.
+    // ggml asserts p0 == 0 and d0 == 1; there is no output-padding
+    // argument (see nn/modules/conv/ConvTranspose1d for the general form).
+    virtual ggml_tensor * conv_transpose_1d(
+        ggml_tensor* a,
+        ggml_tensor* b,
+        int s0,
+        int p0,
+        int d0) = 0;
+
     virtual ggml_tensor* get_rows(
         ggml_tensor* a,
         ggml_tensor* b) = 0;

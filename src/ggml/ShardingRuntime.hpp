@@ -627,6 +627,41 @@ public:
         return traced("conv_3d", {ai, bi}, {{Dist::replicated(), {Dist::replicated(), Dist::replicated()}}}, 4, out_ne, out);
     }
 
+    ggml_tensor* conv_1d(ggml_tensor* a, ggml_tensor* b, int s0, int p0, int d0) override {
+        // ggml_conv_1d composes GGML_OP_IM2COL + MUL_MAT, both of which
+        // go through the meta's handle_generic with scalar_only = true:
+        // a sharded src would ABORT. Only the replicated form is planned.
+        // a is the kernel [K, IC, OC], b the input [L, IC];
+        // out = [L', OC, 1].
+        ggml_tensor* out = parent_.conv_1d(a, b, s0, p0, d0);
+        const int ai = get_id(a);
+        const int bi = get_id(b);
+        const int64_t out_ne[4] = {
+            conv_out_size(nodes_[bi].ne[0], nodes_[ai].ne[0], s0, p0, d0),
+            nodes_[ai].ne[2],
+            1,
+            1,
+        };
+        return traced("conv_1d", {ai, bi}, {{Dist::replicated(), {Dist::replicated(), Dist::replicated()}}}, out_rank_of(out_ne), out_ne, out);
+    }
+
+    ggml_tensor* conv_transpose_1d(ggml_tensor* a, ggml_tensor* b, int s0, int p0, int d0) override {
+        // GGML_OP_CONV_TRANSPOSE_1D goes through the meta's
+        // handle_generic with scalar_only = true: a sharded src would
+        // ABORT. Only the replicated form is planned. a is the kernel
+        // [K, OC, IC], b the input [L, IC]; out = [L', OC, N, 1].
+        ggml_tensor* out = parent_.conv_transpose_1d(a, b, s0, p0, d0);
+        const int ai = get_id(a);
+        const int bi = get_id(b);
+        const int64_t out_ne[4] = {
+            (nodes_[bi].ne[0] - 1) * s0 - 2 * p0 + d0 * (nodes_[ai].ne[0] - 1) + 1,
+            nodes_[ai].ne[1],
+            nodes_[bi].ne[2],
+            1,
+        };
+        return traced("conv_transpose_1d", {ai, bi}, {{Dist::replicated(), {Dist::replicated(), Dist::replicated()}}}, out_rank_of(out_ne), out_ne, out);
+    }
+
     ggml_tensor* pool_2d(ggml_tensor* a, ggml_op_pool op, int k0, int k1, int s0, int s1, float p0, float p1) override {
         // GGML_OP_POOL_2D goes through the meta's handle_generic with
         // scalar_only = true: a sharded src would ABORT. Only the

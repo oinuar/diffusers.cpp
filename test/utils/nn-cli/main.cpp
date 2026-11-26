@@ -9,6 +9,8 @@
 #include "nn/modules/normalization/GroupNorm.hpp"
 #include "nn/modules/conv/Conv2d.hpp"
 #include "nn/modules/conv/Conv3d.hpp"
+#include "nn/modules/conv/Conv1d.hpp"
+#include "nn/modules/conv/ConvTranspose1d.hpp"
 #include "nn/attention/ScaledDotProductAttention.hpp"
 #include "nn/attention/FlashAttentionOp.hpp"
 
@@ -296,6 +298,68 @@ public:
 
             return Computation<Tensor>::all(result);
         }
+        if (args_.get(0) == "Conv1d") {
+            Computation<void> computation({&context});
+
+            auto in_channels = args_.get_one<int64_t>("--in_channels");
+            auto out_channels = args_.get_one<int64_t>("--out_channels");
+            auto kernel_size = args_.get_one<int64_t>("--kernel_size");
+            auto stride = args_.get_optional<int64_t>("--stride").value_or(1);
+            auto padding = args_.get_optional<int64_t>("--padding").value_or(0);
+            auto dilation = args_.get_optional<int64_t>("--dilation").value_or(1);
+            auto bias = args_.get_optional<bool>("--bias").value_or(true);
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
+            auto x_perm = args_.get_optional<Tensor::Shape>("--x_perm");
+
+            Conv1d model(in_channels, out_channels, kernel_size, stride, padding, dilation, bias);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                auto input = *x;
+
+                // The --x_perm view rebuilds the non-contiguous (C, L)
+                // signal the test passed from its contiguous storage
+                // layout.
+                if (x_perm)
+                    input = input.permute(*x_perm);
+
+                return model.forward(scope, input);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "ConvTranspose1d") {
+            Computation<void> computation({&context});
+
+            auto in_channels = args_.get_one<int64_t>("--in_channels");
+            auto out_channels = args_.get_one<int64_t>("--out_channels");
+            auto kernel_size = args_.get_one<int64_t>("--kernel_size");
+            auto stride = args_.get_optional<int64_t>("--stride").value_or(1);
+            auto padding = args_.get_optional<int64_t>("--padding").value_or(0);
+            auto output_padding = args_.get_optional<int64_t>("--output_padding").value_or(0);
+            auto dilation = args_.get_optional<int64_t>("--dilation").value_or(1);
+            auto bias = args_.get_optional<bool>("--bias").value_or(true);
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
+
+            ConvTranspose1d model(in_channels, out_channels, kernel_size, stride, padding, output_padding, dilation, bias);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *x);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
 
         throw std::runtime_error("Uknown command: " + args_.get(0));
     }
