@@ -322,6 +322,36 @@ public:
 
     Tensor repeat(const Shape& repeats) const;
 
+    /** @brief Pads the tensor along its innermost dimensions, mirroring
+     *  torch.nn.functional.pad.
+     *
+     * `pad` is a list of 2*d non-negative pad amounts, the innermost
+     * dimension first: [d_{last}_left, d_{last}_right, ..., d_{rank-d}_left,
+     * d_{rank-d}_right]. Only 1-D to 4-D tensors are supported.
+     *
+     * Modes:
+     *  - "constant" (the default): the padded area is filled with `value`
+     *    (default 0). Any pad amount is allowed and the list may cover all
+     *    `rank` dimensions (2*rank entries), like torch.
+     *  - "reflect": edge-exclusive mirror — [a, b, c, d] with (1, 1) becomes
+     *    [b, a, b, c, d, c]. Each pad amount must be less than the extent of
+     *    the padded dimension (torch's constraint); a violation throws.
+     *  - "replicate": edge-inclusive mirror — [a, b, c, d] with (2, 2)
+     *    becomes [a, a, a, b, c, d, d, d]. Any pad amount (including amounts
+     *    past the extent) is allowed.
+     *
+     * The "reflect" and "replicate" modes pad only the innermost dimensions,
+     * at most three of them, and follow torch's supported combinations
+     * (2-D input: 1 dim, 3-D: 1-2 dims, 4-D: 2-3 dims) — with one extension:
+     * 1-D inputs are supported as well, which torch's F.pad rejects.
+     * Negative amounts (a crop in torch) are not supported and throw.
+     *
+     * The result keeps the input's dtype and is a graph of the existing
+     * fill / repeat / view / concat ops, so the op works through the meta
+     * backend and in Computation<Tensor> graphs.
+     */
+    Tensor pad(const std::vector<int64_t>& pad, const std::string& mode = "constant", float value = 0.0f) const;
+
     /** @brief Chunks a tensor into `n` roughly equal pieces along dimension `dim`. */
     std::vector<Tensor> chunk(int n, int64_t dim = 0) const;
 

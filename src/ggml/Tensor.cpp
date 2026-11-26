@@ -857,6 +857,149 @@ Tensor Tensor::repeat(const Shape& repeats) const {
 
 #endif
 
+namespace {
+
+// A single pad part of `t` along `dim`: the constant-filled block (a FILL
+// of a fresh leaf, so the part has `t`'s dtype and is a graph op), the
+// replicated edge (a REPEAT of the one-element view), or the reflected
+// edge (the reversed slice, a CONCAT of one-element views — ggml has no
+// reverse primitive, and the pad amounts are small in every use).
+Tensor pad_part_constant(const Tensor& t, int64_t dim, int64_t extent, float value) {
+    Tensor::Shape shape = t.shape();
+    shape[dim] = extent;
+
+    return Tensor(Scope::runtime().fill(*Tensor::empty(shape, t.dtype()), value), shape);
+}
+
+Tensor pad_part_replicate(const Tensor& t, int64_t dim, int64_t extent, int64_t edge) {
+    const int64_t rank = t.ndim();
+
+    Tensor::Shape repeats(rank);
+
+    for (int64_t i = 0; i < rank; ++i)
+        repeats[i] = (i == dim) ? extent : 1;
+
+    return t.narrow(dim, edge, 1).repeat(repeats);
+}
+
+// Reverses `t` along `dim` (extent k) by concatenating the one-element
+// views from the end: [x_{k-1}, ..., x_0]. O(k) graph ops — k is the pad
+// amount (0, 1, 2 in the tests, 1 in the VAE convs).
+Tensor pad_part_reflect(const Tensor& t, int64_t dim, int64_t extent, int64_t start) {
+    auto slice = t.narrow(dim, start, extent);
+
+    std::vector<Tensor> parts;
+    parts.reserve(extent);
+
+    for (int64_t i = extent - 1; i >= 0; --i)
+        parts.push_back(slice.narrow(dim, i, 1));
+
+    return Tensor::cat(parts, dim);
+}
+
+}
+
+Tensor Tensor::pad(const std::vector<int64_t>& pad, const std::string& mode, float value) const {
+    throw_if_not_valid();
+
+    const int64_t rank = ndim();
+
+    if (rank < 1 || rank > 4)
+        throw std::invalid_argument("pad(): only 1-D to 4-D tensors are supported, not " + std::to_string(rank) + "-D");
+
+    // torch: "Padding length must be divisible by 2".
+    if (pad.size() % 2 != 0)
+        throw std::invalid_argument("pad(): the pad list length " + std::to_string(pad.size()) + " must be divisible by 2");
+
+    const int64_t n_padded = static_cast<int64_t>(pad.size()) / 2;
+
+    for (const int64_t amount : pad) {
+        if (amount < 0)
+            // torch interprets a negative amount as a crop; this op only
+            // pads (use narrow() to crop).
+            throw std::invalid_argument("pad(): pad amounts must be non-negative, got " + std::to_string(amount));
+    }
+
+    if (mode == "constant") {
+        // torch: "Padding length should be less than or equal to two times
+        // the input dimension but got padding length N and input of
+        // dimension D".
+        if (n_padded > rank)
+            throw std::invalid_argument(
+                "pad(): the pad list length should be less than or equal to two times the input dimension, but got padding length " +
+                std::to_string(pad.size()) + " and input of dimension " + std::to_string(rank));
+    } else if (mode == "reflect" || mode == "replicate") {
+        // torch's non-constant pad kernels support only these
+        // (input rank, number of padded dims) combinations: 2-D: 1,
+        // 3-D: 1-2, 4-D: 2-3. 1-D inputs are rejected by torch — this op
+        // supports them as an extension (the task requires 1-D to 4-D).
+        const int64_t min_padded = (rank == 1) ? 1 : std::max<int64_t>(1, rank - 2);
+        const int64_t max_padded = (rank == 1) ? 1 : std::min<int64_t>(rank - 1, 3);
+
+        if (n_padded < min_padded || n_padded > max_padded)
+            throw std::invalid_argument(
+                "pad(): padding size " + std::to_string(pad.size()) + " is not supported for " +
+                std::to_string(rank) + "-D input tensor in mode \"" + mode + "\"");
+    } else {
+        throw std::invalid_argument("pad(): unsupported mode \"" + mode + "\" (expected \"constant\", \"reflect\", or \"replicate\")");
+    }
+
+    if (pad.empty())
+        return *this;
+
+    auto result = *this;
+
+    // Innermost dimension first (the order of the pad list). Each padded
+    // dimension is independent: the part(s) are cut from the current
+    // result and concatenated around it along the dimension.
+    for (int64_t i = 0; i < n_padded; ++i) {
+        const int64_t dim = rank - 1 - i;
+        const int64_t left = pad[2 * i];
+        const int64_t right = pad[2 * i + 1];
+
+        if (left == 0 && right == 0)
+            continue;
+
+        const int64_t extent = result.shape()[dim];
+
+        if (mode == "reflect" && (left >= extent || right >= extent))
+            // torch: "Padding size should be less than the corresponding
+            // input dimension, but got: padding (l, r) at dimension d of
+            // input [...]".
+            throw std::invalid_argument(
+                "pad(): padding size should be less than the corresponding input dimension, but got: padding (" +
+                std::to_string(left) + ", " + std::to_string(right) + ") at dimension " + std::to_string(dim) +
+                " of input " + result.shape().to_string());
+
+        std::vector<Tensor> parts;
+        parts.reserve(3);
+
+        if (left > 0) {
+            if (mode == "constant")
+                parts.push_back(pad_part_constant(result, dim, left, value));
+            else if (mode == "replicate")
+                parts.push_back(pad_part_replicate(result, dim, left, 0));
+            else
+                parts.push_back(pad_part_reflect(result, dim, left, 1));
+        }
+
+        parts.push_back(result);
+
+        if (right > 0) {
+            if (mode == "constant")
+                parts.push_back(pad_part_constant(result, dim, right, value));
+            else if (mode == "replicate")
+                parts.push_back(pad_part_replicate(result, dim, right, extent - 1));
+            else
+                parts.push_back(pad_part_reflect(result, dim, right, extent - 1 - right));
+        }
+
+        result = Tensor::cat(parts, dim);
+    }
+
+    return result;
+}
+
 Tensor Tensor::sum(int64_t dim, bool keepdim) const {
     throw_if_not_valid();
 

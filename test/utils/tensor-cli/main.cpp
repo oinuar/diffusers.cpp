@@ -214,6 +214,20 @@ public:
             return Computation<Tensor>::all(result);
         }
 
+        if (args_.get(0) == "pad") {
+            Computation<void> computation({&context});
+            auto self = args_.get_one<Computation<Tensor>>("--this", {computation});
+            auto pad = args_.get_many<int64_t>("--pad");
+            auto mode = args_.get_one<std::string>("--mode");
+            auto value = args_.get_optional<float>("--value").value_or(0.0f);
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return (*self).pad(pad, mode, value);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
         if (args_.get(0) == "chunk") {
             Computation<void> computation({&context});
             auto self = args_.get_one<Computation<Tensor>>("--this", {computation});
