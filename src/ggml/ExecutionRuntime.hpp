@@ -165,6 +165,9 @@ public:
     ggml_tensor* sigmoid(
         ggml_tensor* tensor
     ) override;
+    ggml_tensor* tanh(
+        ggml_tensor* tensor
+    ) override;
 
     // Binary
     ggml_tensor* add(

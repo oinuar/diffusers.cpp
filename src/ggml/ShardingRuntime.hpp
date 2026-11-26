@@ -422,6 +422,7 @@ public:
     ggml_tensor* sin(ggml_tensor* t) override { return carry_over_op("sin", parent_.sin(t), t); }
     ggml_tensor* cos(ggml_tensor* t) override { return carry_over_op("cos", parent_.cos(t), t); }
     ggml_tensor* sigmoid(ggml_tensor* t) override { return carry_over_op("sigmoid", parent_.sigmoid(t), t); }
+    ggml_tensor* tanh(ggml_tensor* t) override { return carry_over_op("tanh", parent_.tanh(t), t); }
 
     // ---------------------------------------------------------------------
     // Runtime: binary arithmetic

@@ -444,6 +444,23 @@ public:
     Tensor sum(int64_t dim, bool keepdim = false) const;
 
     Tensor mean(int64_t dim, bool keepdim = false) const;
+    /** @brief Pools the tensor's last dimension adaptively, mirroring
+     *  torch.nn.functional.adaptive_avg_pool1d for 2-D (N, L) and 3-D
+     *  (N, C, L) tensors: the result has the input's shape with the last
+     *  dimension replaced by `output_size`, each output element the mean
+     *  of its input bucket.
+     *
+     * The bucket boundaries match torch exactly: for output index i,
+     * the bucket is [i * L / out, 1 + ((i + 1) * L - 1) / out) in
+     * integer arithmetic — never empty, and overlapping when
+     * `output_size` exceeds the input extent (the upsampling case).
+     * `output_size` must be positive; the input's last extent must be
+     * at least 1 (all other ranks are kept as-is).
+     *
+     * The op is a graph of the existing narrow / mean / cat ops, so it
+     * works through the meta backend and in Computation<Tensor> graphs.
+     */
+    Tensor adaptive_avg_pool1d(int64_t output_size) const;
 
     Tensor operator[](const size_t& index) const {
         return narrow(0, index, 1).squeeze(0);
@@ -462,6 +479,8 @@ private:
     friend Tensor log(const Tensor& tensor);
     friend Tensor sin(const Tensor& tensor);
     friend Tensor cos(const Tensor& tensor);
+    friend Tensor sigmoid(const Tensor& tensor);
+    friend Tensor tanh(const Tensor& tensor);
     friend Tensor pow(const Tensor& base, const Tensor& exponent);
     friend Tensor pow(const Tensor& base, float exponent);
     friend Tensor pow(float base, const Tensor& exponent);
@@ -507,6 +526,33 @@ Tensor log(const Tensor& tensor);
 Tensor sin(const Tensor& tensor);
 
 Tensor cos(const Tensor& tensor);
+Tensor sigmoid(const Tensor& tensor);
+
+Tensor tanh(const Tensor& tensor);
+
+/** @brief The tanh-approximation GeLU, the explicit `gelu_pytorch_tanh`
+ *  expression from transformers' ACT2FN:
+ *  `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`.
+ *
+ *  Note: torch.nn.functional.gelu(x, approximate="tanh") is a different
+ *  (close, but not bit-identical) implementation of the same formula;
+ *  this matches the explicit expression, which is what the Qwen3-VL
+ *  vision MLP and the MiniMax-H3 audio VAE's GeGLU MLP use.
+ *
+ *  Composed from the existing mul / add / scale / tanh ops (constants
+ *  in fp32), so it works through the meta backend and in
+ *  Computation<Tensor> graphs; the result keeps the input's dtype.
+ */
+inline Tensor gelu_tanh(const Tensor& tensor) {
+    // sqrt(2/pi) in double, then to fp32: torch multiplies the fp32
+    // tensor by the double scalar, which the kernel casts to fp32.
+    const float c = (float)std::sqrt(2.0 / 3.14159265358979323846);
+    auto cube = tensor * tensor * tensor;
+    auto inner = tensor + cube * 0.044715f;
+    auto gate = tanh(c * inner) + 1.0f;
+
+    return (tensor * 0.5f) * gate;
+}
 
 inline Tensor pow(const Tensor& base, const Tensor& exponent) {
     // exp(exponent * log(x))  — works for arbitrary real exponents

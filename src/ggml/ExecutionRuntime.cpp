@@ -575,6 +575,11 @@ ggml_tensor* ExecutionRuntime::sigmoid(
 ) {
     return ggml_sigmoid(*Scope::context(), tensor);
 }
+ggml_tensor* ExecutionRuntime::tanh(
+    ggml_tensor* tensor
+) {
+    return ggml_tanh(*Scope::context(), tensor);
+}
 
 // -----------------------------------------------------------------------------
 // Binary arithmetic

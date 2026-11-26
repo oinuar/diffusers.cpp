@@ -627,6 +627,50 @@ public:
 
             return Computation<Tensor>::all(result);
         }
+        if (args_.get(0) == "sigmoid") {
+            Computation<void> computation({&context});
+            auto self = args_.get_one<Computation<Tensor>>("--this", {computation});
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return sigmoid(*self);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "tanh") {
+            Computation<void> computation({&context});
+            auto self = args_.get_one<Computation<Tensor>>("--this", {computation});
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return tanh(*self);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "gelu_tanh") {
+            Computation<void> computation({&context});
+            auto self = args_.get_one<Computation<Tensor>>("--this", {computation});
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return gelu_tanh(*self);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "adaptive_avg_pool1d") {
+            Computation<void> computation({&context});
+            auto self = args_.get_one<Computation<Tensor>>("--this", {computation});
+            auto output_size = args_.get_one<int64_t>("--output_size");
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return (*self).adaptive_avg_pool1d(output_size);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
 
         throw std::runtime_error("Uknown command: " + args_.get(0));
     }

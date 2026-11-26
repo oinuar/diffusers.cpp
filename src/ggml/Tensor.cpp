@@ -1256,6 +1256,46 @@ Tensor Tensor::mean(int64_t dim, bool keepdim) const {
     return t / static_cast<float>(size);
 }
 
+Tensor Tensor::adaptive_avg_pool1d(int64_t output_size) const {
+    throw_if_not_valid();
+
+    const int64_t rank = ndim();
+
+    // torch.nn.functional.adaptive_avg_pool1d accepts 2-D (N, L) and
+    // 3-D (N, C, L) tensors; the reduction is always over the last dim.
+    if (rank < 2 || rank > 3)
+        throw std::invalid_argument(
+            "adaptive_avg_pool1d(): expected a 2-D or 3-D tensor, got rank " + std::to_string(rank));
+
+    if (output_size <= 0)
+        throw std::invalid_argument("adaptive_avg_pool1d(): output_size must be positive");
+
+    const int64_t dim = rank - 1;
+    const int64_t input_size = shape_[dim];
+
+    // torch's bucket boundaries (adaptive_avg_pool1d delegates to the
+    // 2-D kernel's start_index / end_index): for output index i over an
+    // input extent L and output extent out,
+    //
+    //   start = i * L / out              (integer division)
+    //   end   = 1 + ((i + 1) * L - 1) / out   (integer division)
+    //
+    // The end formula (one past the floor) keeps every bucket
+    // non-empty, so out > L (upsampling) averages overlapping windows
+    // instead of producing empty ones.
+    std::vector<Tensor> buckets;
+    buckets.reserve(output_size);
+
+    for (int64_t i = 0; i < output_size; ++i) {
+        const int64_t start = (i / output_size) * input_size + ((i % output_size) * input_size) / output_size;
+        const int64_t end = 1 + ((i + 1) * input_size - 1) / output_size;
+
+        buckets.push_back(narrow(dim, start, end - start).mean(dim, /*keepdim=*/true));
+    }
+
+    return cat(buckets, dim);
+}
+
 Tensor Tensor::operator[](const std::vector<Slice>& indices) const {
     throw_if_not_valid();
 
@@ -1419,6 +1459,14 @@ Tensor sin(const Tensor& tensor) {
 
 Tensor cos(const Tensor& tensor) {
     return Tensor(Scope::runtime().cos(tensor.t_), tensor.shape_);
+}
+
+Tensor sigmoid(const Tensor& tensor) {
+    return Tensor(Scope::runtime().sigmoid(tensor.t_), tensor.shape_);
+}
+
+Tensor tanh(const Tensor& tensor) {
+    return Tensor(Scope::runtime().tanh(tensor.t_), tensor.shape_);
 }
 
 ggml_type Tensor::DType<void>::unify(ggml_type a, ggml_type b) {

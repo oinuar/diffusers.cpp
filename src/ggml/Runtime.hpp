@@ -92,6 +92,9 @@ public:
     virtual ggml_tensor* sigmoid(
         ggml_tensor* tensor
     ) = 0;
+    virtual ggml_tensor* tanh(
+        ggml_tensor* tensor
+    ) = 0;
 
     // -------------------------------------------------------------------------
     // Binary arithmetic
