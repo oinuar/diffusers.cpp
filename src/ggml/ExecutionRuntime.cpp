@@ -847,6 +847,27 @@ ggml_tensor * ExecutionRuntime::conv_2d_direct(
     return ggml_conv_2d_direct(*Scope::context(), a, b, s0, s1, p0, p1, d0, d1);
 }
 
+ggml_tensor * ExecutionRuntime::conv_3d_direct(
+    ggml_tensor* a,
+    ggml_tensor* b,
+    int s0,
+    int s1,
+    int s2,
+    int p0,
+    int p1,
+    int p2,
+    int d0,
+    int d1,
+    int d2,
+    int n_channels,
+    int n_batch,
+    int n_channels_out)
+{
+    return ggml_conv_3d_direct(
+        *Scope::context(), a, b, s0, s1, s2, p0, p1, p2, d0, d1, d2,
+        n_channels, n_batch, n_channels_out);
+}
+
 ggml_tensor* ExecutionRuntime::get_rows(
     ggml_tensor* a,
     ggml_tensor* b)

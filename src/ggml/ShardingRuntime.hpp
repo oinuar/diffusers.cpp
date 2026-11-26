@@ -610,6 +610,23 @@ public:
         return traced("conv_2d", {ai, bi}, {{Dist::replicated(), {Dist::replicated(), Dist::replicated()}}}, 4, out_ne, out);
     }
 
+    ggml_tensor* conv_3d_direct(ggml_tensor* a, ggml_tensor* b, int s0, int s1, int s2, int p0, int p1, int p2, int d0, int d1, int d2, int n_channels, int n_batch, int n_channels_out) override {
+        // GGML_OP_CONV_3D goes through the meta's handle_generic with
+        // scalar_only = true: a sharded src would ABORT. Only the
+        // replicated form is planned. a is the kernel [KW, KH, KD,
+        // IC*OC], b the input [W, H, D, C*N]; out = [OW, OH, OD, OC*N].
+        ggml_tensor* out = parent_.conv_3d_direct(a, b, s0, s1, s2, p0, p1, p2, d0, d1, d2, n_channels, n_batch, n_channels_out);
+        const int ai = get_id(a);
+        const int bi = get_id(b);
+        const int64_t out_ne[4] = {
+            conv_out_size(nodes_[bi].ne[0], nodes_[ai].ne[0], s0, p0, d0),
+            conv_out_size(nodes_[bi].ne[1], nodes_[ai].ne[1], s1, p1, d1),
+            conv_out_size(nodes_[bi].ne[2], nodes_[ai].ne[2], s2, p2, d2),
+            (int64_t)n_channels_out * n_batch,
+        };
+        return traced("conv_3d", {ai, bi}, {{Dist::replicated(), {Dist::replicated(), Dist::replicated()}}}, 4, out_ne, out);
+    }
+
     ggml_tensor* pool_2d(ggml_tensor* a, ggml_op_pool op, int k0, int k1, int s0, int s1, float p0, float p1) override {
         // GGML_OP_POOL_2D goes through the meta's handle_generic with
         // scalar_only = true: a sharded src would ABORT. Only the

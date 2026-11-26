@@ -8,10 +8,29 @@
 #include "nn/modules/normalization/LayerNorm.hpp"
 #include "nn/modules/normalization/GroupNorm.hpp"
 #include "nn/modules/conv/Conv2d.hpp"
+#include "nn/modules/conv/Conv3d.hpp"
 #include "nn/attention/ScaledDotProductAttention.hpp"
 #include "nn/attention/FlashAttentionOp.hpp"
 
+#include <array>
 #include <numeric>
+#include <stdexcept>
+
+namespace {
+
+// Expand a scalar (1 value) to a 3-tuple (3 values), mirroring the
+// int / per-axis argument shapes of nn.Conv3d.
+std::array<int64_t, 3> conv3d_axis(const char* name, const std::vector<int64_t>& values) {
+    if (values.size() == 1)
+        return {values[0], values[0], values[0]};
+
+    if (values.size() == 3)
+        return {values[0], values[1], values[2]};
+
+    throw std::runtime_error(std::string(name) + ": expected 1 or 3 values, got " + std::to_string(values.size()));
+}
+
+}
 
 class TestNnCLI : public TestCLI {
 public:
@@ -179,6 +198,40 @@ public:
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
                 return model.forward(scope, *x);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "Conv3d") {
+            Computation<void> computation({&context});
+
+            auto in_channels = args_.get_one<int64_t>("--in_channels");
+            auto out_channels = args_.get_one<int64_t>("--out_channels");
+            auto kernel_size = conv3d_axis("Conv3d --kernel_size", args_.get_many<int64_t>("--kernel_size"));
+            auto stride = conv3d_axis("Conv3d --stride", args_.get_many<int64_t>("--stride"));
+            auto padding = conv3d_axis("Conv3d --padding", args_.get_many<int64_t>("--padding"));
+            auto dilation = conv3d_axis("Conv3d --dilation", args_.get_many<int64_t>("--dilation"));
+            auto bias = args_.get_optional<bool>("--bias").value_or(true);
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
+            auto x_perm = args_.get_optional<Tensor::Shape>("--x_perm");
+
+            Conv3d model(in_channels, out_channels, kernel_size, stride, padding, dilation, bias);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                auto input = *x;
+
+                // The --x_perm view rebuilds the non-contiguous volume
+                // the test passed from its contiguous storage layout.
+                if (x_perm)
+                    input = input.permute(*x_perm);
+
+                return model.forward(scope, input);
             });
 
             return Computation<Tensor>::all(result);

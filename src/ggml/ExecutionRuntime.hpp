@@ -318,6 +318,22 @@ public:
         int d0,
         int d1) override;
 
+    ggml_tensor * conv_3d_direct(
+        ggml_tensor* a,
+        ggml_tensor* b,
+        int s0,
+        int s1,
+        int s2,
+        int p0,
+        int p1,
+        int p2,
+        int d0,
+        int d1,
+        int d2,
+        int n_channels,
+        int n_batch,
+        int n_channels_out) override;
+
     ggml_tensor* get_rows(
         ggml_tensor* a,
         ggml_tensor* b) override;

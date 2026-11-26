@@ -272,6 +272,24 @@ public:
         int d0,
         int d1) = 0;
 
+    // ggml_conv_3d_direct: a is the kernel [KW, KH, KD, IC*OC], b the
+    // input [W, H, D, C*N]; out = [OW, OH, OD, OC*N].
+    virtual ggml_tensor * conv_3d_direct(
+        ggml_tensor* a,
+        ggml_tensor* b,
+        int s0,
+        int s1,
+        int s2,
+        int p0,
+        int p1,
+        int p2,
+        int d0,
+        int d1,
+        int d2,
+        int n_channels,
+        int n_batch,
+        int n_channels_out) = 0;
+
     virtual ggml_tensor* get_rows(
         ggml_tensor* a,
         ggml_tensor* b) = 0;
