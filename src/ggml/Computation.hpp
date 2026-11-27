@@ -186,16 +186,23 @@ struct ComputationDescription {
     // ExecutionRuntime before the state context is allocated.
     std::unordered_map<ggml_tensor*, Tensor> state_cells;
 
+    // The scratch / state context object capacity. A single scope's
+    // graph can carry a lot of ggml objects: the MiniMax-H3 audio
+    // VAE's BigVGAN decoder at the released shape builds about six
+    // thousand (its ~127 alias-free activations each expand to
+    // dozens of pad / upsample / downsample nodes).
+    static constexpr size_t kContextCapacity = 16384;
+
     Context& context() {
         if (!state)
-            state.emplace(6000 /*TODO: remove temporary fix to get around context exhaustion problem*/);
+            state.emplace(kContextCapacity /*TODO: remove temporary fix to get around context exhaustion problem*/);
         return *state;
     }
 
     ComputationScope& add_scope() {
         scopes.push_back(ComputationScope());
         auto& r = scopes.back();
-        r.context.emplace(6000 /*TODO: remove temporary fix to get around context exhaustion problem*/);
+        r.context.emplace(kContextCapacity /*TODO: remove temporary fix to get around context exhaustion problem*/);
         return r;
     }
 

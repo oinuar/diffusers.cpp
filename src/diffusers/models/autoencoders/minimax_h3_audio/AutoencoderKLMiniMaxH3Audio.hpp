@@ -11,8 +11,9 @@
 // (downsampling by prod(encoder_rates) = 800, i.e. 40 latents/s at
 // 32 kHz), a causal-attention projection (pre_block) that rewires the
 // 2048-wide encoder trunk to the 32-channel latent width, the
-// mean_proj / logs_proj posterior heads, and (task 11) a BigVGAN
-// decoder.
+// mean_proj / logs_proj posterior heads, and a BigVGAN decoder
+// (dec_in_proj + MiniMaxH3AudioBigVGANDecoder, upsampling by
+// prod(decoder_rates) = 800).
 //
 // The data travels as channel-first 2-D waveforms (C, L) with C = 1
 // per mono channel; the pipeline passes the two stereo channels as a
@@ -60,6 +61,12 @@ public:
     // (batch, latent_channels, samples / 800); the MiniMax-H3
     // pipeline always consumes the posterior mean (mode()).
     MiniMaxH3AudioDiagonalGaussianDistribution encode(Scope& scope, Tensor x);
+
+    // latents: (batch, latent_channels, N), the denormalized latents
+    // (the MiniMax-H3 pipeline passes the two stereo channels as a
+    // 2-batch). Returns the waveform (batch, N * hop_length), clamped
+    // to [-1, 1] inside the decoder.
+    Tensor decode(Scope& scope, Tensor latents);
 
     int64_t hop_length() const;
 

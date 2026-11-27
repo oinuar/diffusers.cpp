@@ -14,7 +14,9 @@
 #include "nn/modules/conv/Conv3d.hpp"
 #include "diffusers/schedulers/scheduling_minimax_h3/MiniMaxH3Scheduler.hpp"
 #include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioActivation1d.hpp"
+#include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioAMPBlock.hpp"
 #include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioAttnProjection.hpp"
+#include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioBigVGANDecoder.hpp"
 #include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioCausalAttention.hpp"
 #include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioEncoder.hpp"
 #include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioEncoderBlock.hpp"
@@ -26,6 +28,7 @@
 #include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioUpSample1d.hpp"
 #include "diffusers/models/autoencoders/minimax_h3_audio/AutoencoderKLMiniMaxH3Audio.hpp"
 
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
 
@@ -139,11 +142,68 @@ AutoencoderKLMiniMaxH3::Config parse_vae_config(const ArgumentParser& args) {
     return config;
 }
 
+// The shared AutoencoderKLMiniMaxH3Audio configuration options:
+// the encoder half (encoder_dim / encoder_rates / latent_dim /
+// latent_channels / num_attention_heads) and the BigVGAN decoder
+// half (decoder_dim / decoder_rates / decoder_kernel_sizes /
+// resblock_kernel_sizes / resblock_dilation_sizes, the last one a
+// JSON list of int lists, e.g. [[1,3,5],[1,3,5],[1,3,5]]).
+AutoencoderKLMiniMaxH3Audio::Config parse_audio_vae_config(const ArgumentParser& args) {
+    auto config = AutoencoderKLMiniMaxH3Audio::Config();
+
+    if (auto value = args.get_optional<int64_t>("--encoder_dim"))
+        config.encoder_dim = *value;
+
+    if (auto value = args.get_many<int64_t>("--encoder_rates"); !value.empty())
+        config.encoder_rates = std::move(value);
+
+    if (auto value = args.get_optional<int64_t>("--latent_dim"))
+        config.latent_dim = *value;
+
+    if (auto value = args.get_optional<int64_t>("--latent_channels"))
+        config.latent_channels = *value;
+
+    if (auto value = args.get_optional<int64_t>("--num_attention_heads"))
+        config.num_attention_heads = *value;
+
+    if (auto value = args.get_optional<int64_t>("--decoder_dim"))
+        config.decoder_dim = *value;
+
+    if (auto value = args.get_many<int64_t>("--decoder_rates"); !value.empty())
+        config.decoder_rates = std::move(value);
+
+    if (auto value = args.get_many<int64_t>("--decoder_kernel_sizes"); !value.empty())
+        config.decoder_kernel_sizes = std::move(value);
+
+    if (auto value = args.get_many<int64_t>("--resblock_kernel_sizes"); !value.empty())
+        config.resblock_kernel_sizes = std::move(value);
+
+    if (auto value = args.get_optional<nlohmann::json>("--resblock_dilation_sizes")) {
+        config.resblock_dilation_sizes.clear();
+
+        for (auto& group : *value)
+            config.resblock_dilation_sizes.push_back(group.get<std::vector<int64_t>>());
+    }
+
+    return config;
+}
+
 }
 
 class TestMiniMaxH3CLI : public TestCLI {
 public:
     TestMiniMaxH3CLI(int argc, char** argv) : TestCLI(argc, argv) {}
+
+    virtual size_t get_graph_size() const {
+        // The audio VAE at the release shape carries a few thousand
+        // parameter tensors in the weights context, past the default
+        // 2048-object capacity.
+        if (args_.get(0).rfind("AutoencoderKLMiniMaxH3Audio", 0) == 0 ||
+            args_.get(0).rfind("MiniMaxH3Audio", 0) == 0)
+            return 16384;
+
+        return TestCLI::get_graph_size();
+    }
 
     virtual Computation<std::vector<Tensor>> compute(Context& context) {
 
@@ -880,22 +940,7 @@ public:
         if (args_.get(0) == "AutoencoderKLMiniMaxH3Audio_encode") {
             Computation<void> computation({&context});
 
-            auto config = AutoencoderKLMiniMaxH3Audio::Config();
-
-            if (auto value = args_.get_optional<int64_t>("--encoder_dim"))
-                config.encoder_dim = *value;
-
-            if (auto value = args_.get_many<int64_t>("--encoder_rates"); !value.empty())
-                config.encoder_rates = std::move(value);
-
-            if (auto value = args_.get_optional<int64_t>("--latent_dim"))
-                config.latent_dim = *value;
-
-            if (auto value = args_.get_optional<int64_t>("--latent_channels"))
-                config.latent_channels = *value;
-
-            if (auto value = args_.get_optional<int64_t>("--num_attention_heads"))
-                config.num_attention_heads = *value;
+            auto config = parse_audio_vae_config(args_);
 
             auto sample = args_.get_one<Computation<Tensor>>("--sample", {computation});
 
@@ -914,6 +959,120 @@ public:
             });
 
             return result;
+        }
+
+        if (args_.get(0) == "AutoencoderKLMiniMaxH3Audio_decode") {
+            Computation<void> computation({&context});
+
+            auto config = parse_audio_vae_config(args_);
+
+            auto latents = args_.get_one<Computation<Tensor>>("--latents", {computation});
+
+            auto model = std::make_shared<AutoencoderKLMiniMaxH3Audio>(config);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model->accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([model, &latents](Scope scope) -> Tensor {
+                return model->decode(scope, *latents);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "AutoencoderKLMiniMaxH3Audio_forward") {
+            // The reference forward(sample) round trip: encode, take
+            // the posterior mode (MiniMax-H3 never samples), decode.
+            // One graph, no host-side branching on data.
+            Computation<void> computation({&context});
+
+            auto config = parse_audio_vae_config(args_);
+
+            auto sample = args_.get_one<Computation<Tensor>>("--sample", {computation});
+
+            auto model = std::make_shared<AutoencoderKLMiniMaxH3Audio>(config);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model->accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([model, &sample](Scope scope) -> Tensor {
+                auto posterior = model->encode(scope, *sample);
+
+                return model->decode(scope, posterior.mode());
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3AudioAMPBlock") {
+            Computation<void> computation({&context});
+
+            auto channels = args_.get_one<int64_t>("--channels");
+            auto kernel_size = args_.get_one<int64_t>("--kernel_size");
+            auto dilation = args_.get_many<int64_t>("--dilation");
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            if (dilation.empty())
+                throw std::runtime_error("Missing option: --dilation");
+
+            MiniMaxH3AudioAMPBlock model(channels, kernel_size, dilation);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3AudioBigVGANDecoder") {
+            Computation<void> computation({&context});
+
+            auto in_channels = args_.get_one<int64_t>("--in_channels");
+            auto upsample_initial_channel = args_.get_one<int64_t>("--upsample_initial_channel");
+            auto upsample_rates = args_.get_many<int64_t>("--upsample_rates");
+            auto upsample_kernel_sizes = args_.get_many<int64_t>("--upsample_kernel_sizes");
+            auto resblock_kernel_sizes = args_.get_many<int64_t>("--resblock_kernel_sizes");
+
+            auto resblock_dilation_sizes = args_.get_one<nlohmann::json>("--resblock_dilation_sizes");
+
+            std::vector<std::vector<int64_t>> dilations;
+
+            for (auto& group : resblock_dilation_sizes)
+                dilations.push_back(group.get<std::vector<int64_t>>());
+
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            if (upsample_rates.empty() || upsample_kernel_sizes.empty() || resblock_kernel_sizes.empty())
+                throw std::runtime_error("Missing option: --upsample_rates / --upsample_kernel_sizes / --resblock_kernel_sizes");
+
+            MiniMaxH3AudioBigVGANDecoder model(
+                in_channels,
+                upsample_initial_channel,
+                upsample_rates,
+                upsample_kernel_sizes,
+                resblock_kernel_sizes,
+                dilations
+            );
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
         }
 
         throw std::runtime_error("Unknown command: " + args_.get(0));

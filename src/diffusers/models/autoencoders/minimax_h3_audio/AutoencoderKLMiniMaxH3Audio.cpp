@@ -1,5 +1,6 @@
 #include "diffusers/models/autoencoders/minimax_h3_audio/AutoencoderKLMiniMaxH3Audio.hpp"
 #include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioAttnProjection.hpp"
+#include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioBigVGANDecoder.hpp"
 #include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioEncoder.hpp"
 #include "nn/modules/conv/Conv1d.hpp"
 #include <fstream>
@@ -59,6 +60,28 @@ AutoencoderKLMiniMaxH3Audio::AutoencoderKLMiniMaxH3Audio(const Config& config)
     for (auto rate : config.encoder_rates)
         hop_length_ *= rate;
 
+    const auto decoder_hop = [&config]() {
+        auto product = 1;
+
+        for (auto rate : config.decoder_rates)
+            product *= rate;
+
+        return product;
+    }();
+
+    if (decoder_hop != hop_length_)
+        throw std::invalid_argument(
+            "`decoder_rates` must upsample by the encoder hop length " +
+            std::to_string(hop_length_) + ", got " + std::to_string(decoder_hop) + "."
+        );
+
+    if (config.latent_dim % config.latent_channels != 0)
+        throw std::invalid_argument(
+            "`latent_dim` (" + std::to_string(config.latent_dim) +
+            ") must be a multiple of `latent_channels` (" +
+            std::to_string(config.latent_channels) + ")."
+        );
+
     modules["encoder"] =
         std::make_shared<MiniMaxH3AudioEncoder>(
             config.encoder_dim,
@@ -78,6 +101,18 @@ AutoencoderKLMiniMaxH3Audio::AutoencoderKLMiniMaxH3Audio(const Config& config)
 
     modules["logs_proj"] =
         std::make_shared<Conv1d>(config.latent_channels, config.latent_channels, 1);
+
+    modules["dec_in_proj"] =
+        std::make_shared<Conv1d>(config.latent_channels, config.latent_dim, 1);
+
+    modules["decoder"] = std::make_shared<MiniMaxH3AudioBigVGANDecoder>(
+        config.latent_dim,
+        config.decoder_dim,
+        config.decoder_rates,
+        config.decoder_kernel_sizes,
+        config.resblock_kernel_sizes,
+        config.resblock_dilation_sizes
+    );
 }
 
 MiniMaxH3AudioDiagonalGaussianDistribution AutoencoderKLMiniMaxH3Audio::encode(
@@ -134,6 +169,46 @@ MiniMaxH3AudioDiagonalGaussianDistribution AutoencoderKLMiniMaxH3Audio::encode(
         Tensor::cat(means, 0).reshape(latent),
         Tensor::cat(logs, 0).reshape(latent)
     );
+}
+
+Tensor AutoencoderKLMiniMaxH3Audio::decode(
+    Scope& scope,
+    Tensor latents
+)
+{
+    if (latents.ndim() != 3)
+        throw std::runtime_error(
+            "decode(): latents must be (batch, latent_channels, N), got rank " +
+            std::to_string(latents.ndim())
+        );
+
+    if (latents.shape()[1] != config_.latent_channels)
+        throw std::runtime_error(
+            "decode(): latents must have latent_channels = " +
+            std::to_string(config_.latent_channels) + " channels, got " +
+            std::to_string(latents.shape()[1])
+        );
+
+    auto dec_in_proj = std::static_pointer_cast<Conv1d>(modules["dec_in_proj"]);
+    auto decoder = std::static_pointer_cast<MiniMaxH3AudioBigVGANDecoder>(modules["decoder"]);
+
+    // The conv stack is channel-first (C, L) with the batch folded
+    // out, so the batch travels one item at a time (the pipeline's
+    // stereo 2-batch is two such items), as in encode().
+    std::vector<Tensor> items;
+    items.reserve(latents.shape()[0]);
+
+    for (auto b = 0; b < latents.shape()[0]; ++b) {
+        auto item = latents.narrow(0, b, 1).squeeze(0);  // (latent_channels, N)
+
+        item = decoder->forward(scope, dec_in_proj->forward(scope, item));
+
+        // (1, N * hop_length); the channel-first cat along the batch
+        // dim below yields the (batch, samples) waveform.
+        items.push_back(item);
+    }
+
+    return Tensor::cat(items, 0);  // (batch, N * hop_length)
 }
 
 int64_t AutoencoderKLMiniMaxH3Audio::hop_length() const {
