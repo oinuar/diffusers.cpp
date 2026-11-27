@@ -10,6 +10,7 @@
 #include "diffusers/models/autoencoders/minimax_h3/MiniMaxH3VideoTransformerBlock.hpp"
 #include "diffusers/models/autoencoders/minimax_h3/MiniMaxH3VideoResnetBlock3d.hpp"
 #include "diffusers/models/autoencoders/minimax_h3/MiniMaxH3VideoViTDecoder3d.hpp"
+#include "diffusers/models/autoencoders/minimax_h3/AutoencoderKLMiniMaxH3.hpp"
 #include "nn/modules/conv/Conv3d.hpp"
 #include "diffusers/schedulers/scheduling_minimax_h3/MiniMaxH3Scheduler.hpp"
 
@@ -42,6 +43,89 @@ public:
         modules["quant_conv"] = quant_conv;
     }
 };
+
+// The shared AutoencoderKLMiniMaxH3 configuration options, the
+// encode and decode commands' common part.
+AutoencoderKLMiniMaxH3::Config parse_vae_config(const ArgumentParser& args) {
+    auto config = AutoencoderKLMiniMaxH3::Config();
+
+    if (auto value = args.get_optional<int64_t>("--in_channels"))
+        config.in_channels = *value;
+
+    if (auto value = args.get_optional<int64_t>("--out_channels"))
+        config.out_channels = *value;
+
+    if (auto value = args.get_optional<int64_t>("--latent_channels"))
+        config.latent_channels = *value;
+
+    if (auto value = args.get_many<int64_t>("--block_out_channels"); !value.empty())
+        config.block_out_channels = std::move(value);
+
+    if (auto value = args.get_optional<int64_t>("--layers_per_block"))
+        config.layers_per_block = *value;
+
+    if (auto value = args.get_many<int64_t>("--spatial_downsample_factors"); !value.empty())
+        config.spatial_downsample_factors = std::move(value);
+
+    if (auto value = args.get_many<int64_t>("--temporal_downsample_factors"); !value.empty())
+        config.temporal_downsample_factors = std::move(value);
+
+    if (auto value = args.get_optional<int64_t>("--norm_num_groups"))
+        config.norm_num_groups = *value;
+
+    if (auto value = args.get_optional<float>("--norm_eps"))
+        config.norm_eps = *value;
+
+    if (auto value = args.get_optional<std::string>("--spatial_padding_mode"))
+        config.spatial_padding_mode = std::move(*value);
+
+    if (auto value = args.get_optional<int64_t>("--decoder_num_layers"))
+        config.decoder_num_layers = *value;
+
+    if (auto value = args.get_optional<int64_t>("--decoder_num_attention_heads"))
+        config.decoder_num_attention_heads = *value;
+
+    if (auto value = args.get_optional<int64_t>("--decoder_attention_head_dim"))
+        config.decoder_attention_head_dim = *value;
+
+    if (auto value = args.get_optional<int64_t>("--decoder_num_register_tokens"))
+        config.decoder_num_register_tokens = *value;
+
+    if (auto value = args.get_optional<int64_t>("--decoder_ffn_mult"))
+        config.decoder_ffn_mult = *value;
+
+    if (auto value = args.get_optional<float>("--decoder_rope_theta"))
+        config.decoder_rope_theta = *value;
+
+    if (auto value = args.get_optional<float>("--decoder_rope_dim_ratio"))
+        config.decoder_rope_dim_ratio = *value;
+
+    if (auto value = args.get_optional<float>("--decoder_norm_eps"))
+        config.decoder_norm_eps = *value;
+
+    if (auto value = args.get_optional<int64_t>("--clip_length"))
+        config.clip_length = *value;
+
+    if (auto value = args.get_optional<int64_t>("--token_drop"))
+        config.token_drop = *value;
+
+    if (auto value = args.get_optional<bool>("--use_tiling"))
+        config.use_tiling = *value;
+
+    if (auto value = args.get_optional<int64_t>("--tile_sample_min_height"))
+        config.tile_sample_min_height = *value;
+
+    if (auto value = args.get_optional<int64_t>("--tile_sample_min_width"))
+        config.tile_sample_min_width = *value;
+
+    if (auto value = args.get_optional<int64_t>("--tile_sample_min_overlap_height"))
+        config.tile_sample_min_overlap_height = *value;
+
+    if (auto value = args.get_optional<int64_t>("--tile_sample_min_overlap_width"))
+        config.tile_sample_min_overlap_width = *value;
+
+    return config;
+}
 
 }
 
@@ -466,6 +550,49 @@ public:
 
             auto result = computation.scope([&](Scope scope) -> Tensor {
                 return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "AutoencoderKLMiniMaxH3_encode") {
+            Computation<void> computation({&context});
+
+            auto config = parse_vae_config(args_);
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            auto model = std::make_shared<AutoencoderKLMiniMaxH3>(config);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model->accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([model, &hidden_states](Scope scope) -> std::vector<Tensor> {
+                auto posterior = model->encode(scope, *hidden_states);
+
+                // The moments split: mean / logvar (mode == mean).
+                return {posterior.mean(), posterior.logvar()};
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "AutoencoderKLMiniMaxH3_decode") {
+            Computation<void> computation({&context});
+
+            auto config = parse_vae_config(args_);
+            auto latents = args_.get_one<Computation<Tensor>>("--latents", {computation});
+
+            auto model = std::make_shared<AutoencoderKLMiniMaxH3>(config);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model->accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([model, &latents](Scope scope) -> Tensor {
+                return model->decode(scope, *latents);
             });
 
             return Computation<Tensor>::all(result);

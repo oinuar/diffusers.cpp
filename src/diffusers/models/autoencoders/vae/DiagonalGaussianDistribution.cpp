@@ -6,11 +6,12 @@
 DiagonalGaussianDistribution::DiagonalGaussianDistribution(
     Scope& scope,
     Tensor parameters,
-    bool deterministic
+    bool deterministic,
+    int64_t split_dim
 )
     : deterministic_(deterministic)
 {
-    auto chunks = parameters.chunk(2, 1);
+    auto chunks = parameters.chunk(2, split_dim);
 
     mean_ = chunks[0];
     logvar_ = chunks[1];
