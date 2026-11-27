@@ -133,29 +133,29 @@ public:
      *  @param component the component prefix ("" for a standalone model)
      */
     std::optional<ggml_type> resolve(const std::string& name, const std::string& component = "") const {
-        const TypeSpec* type_spec = nullptr;
+        const TypeSpec* selected = nullptr;
 
         if (components.empty()) {
             if (type_spec)
-                type_spec = &*type_spec;
+                selected = &*type_spec;
         }
         else {
             for (auto& [name, spec] : components) {
                 if (name == component) {
-                    type_spec = &spec;
+                    selected = &spec;
                     break;
                 }
             }
 
-            if (!type_spec && fallback)
-                type_spec = &*fallback;
+            if (!selected && fallback)
+                selected = &*fallback;
         }
 
-        if (!type_spec)
+        if (!selected)
             return std::nullopt;
 
         // 1. An exact tensor name entry of the pattern object
-        for (auto& [pattern, type] : type_spec->patterns) {
+        for (auto& [pattern, type] : selected->patterns) {
             if (pattern == name)
                 return type;
         }
@@ -165,7 +165,7 @@ public:
         ggml_type best = GGML_TYPE_COUNT;
         int best_len = -1;
 
-        for (auto& [pattern, type] : type_spec->patterns) {
+        for (auto& [pattern, type] : selected->patterns) {
             auto len = static_cast<int>(pattern.size());
 
             if (len > best_len && fnmatch(pattern, name)) {
@@ -178,8 +178,8 @@ public:
             return best;
 
         // 3. The component-wide default type
-        if (type_spec->type)
-            return *type_spec->type;
+        if (selected->type)
+            return *selected->type;
 
         // 4. The tensor's original dtype
         return std::nullopt;

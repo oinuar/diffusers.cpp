@@ -27,6 +27,15 @@
 #include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioSnakeBeta.hpp"
 #include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioUpSample1d.hpp"
 #include "diffusers/models/autoencoders/minimax_h3_audio/AutoencoderKLMiniMaxH3Audio.hpp"
+#include "diffusers/models/transformers/minimax_h3/MiniMaxH3RotaryPosEmbed.hpp"
+#include "diffusers/models/transformers/minimax_h3/MiniMaxH3AdaLayerNormModulation.hpp"
+#include "diffusers/models/transformers/minimax_h3/MiniMaxH3AdaLayerNormOut.hpp"
+#include "diffusers/models/transformers/minimax_h3/MiniMaxH3Attention.hpp"
+#include "diffusers/models/transformers/minimax_h3/MiniMaxH3TokenRefiner.hpp"
+#include "diffusers/models/transformers/minimax_h3/MiniMaxH3TokenRefinerBlock.hpp"
+#include "diffusers/models/transformers/minimax_h3/MiniMaxH3TransformerBlock.hpp"
+#include "diffusers/models/transformers/minimax_h3/MiniMaxH3Transformer3DModel.hpp"
+#include "nn/ParameterDtypes.hpp"
 
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -188,6 +197,96 @@ AutoencoderKLMiniMaxH3Audio::Config parse_audio_vae_config(const ArgumentParser&
     return config;
 }
 
+// The shared MiniMaxH3Transformer3DModel configuration options, the
+// Config's defaults otherwise.
+MiniMaxH3Transformer3DModel::Config parse_transformer_config(const ArgumentParser& args) {
+    auto config = MiniMaxH3Transformer3DModel::Config();
+
+    if (auto value = args.get_optional<int64_t>("--num_attention_heads"))
+        config.num_attention_heads = *value;
+
+    if (auto value = args.get_optional<int64_t>("--attention_head_dim"))
+        config.attention_head_dim = *value;
+
+    if (auto value = args.get_optional<int64_t>("--hidden_size"))
+        config.hidden_size = *value;
+
+    if (auto value = args.get_optional<int64_t>("--num_layers"))
+        config.num_layers = *value;
+
+    if (auto value = args.get_optional<int64_t>("--num_refiner_layers"))
+        config.num_refiner_layers = *value;
+
+    if (auto value = args.get_optional<int64_t>("--ffn_dim"))
+        config.ffn_dim = *value;
+
+    if (auto value = args.get_optional<int64_t>("--in_channels"))
+        config.in_channels = *value;
+
+    if (auto value = args.get_optional<int64_t>("--audio_in_channels"))
+        config.audio_in_channels = *value;
+
+    if (auto value = args.get_many<int64_t>("--patch_size"); !value.empty()) {
+        if (value.size() != 3)
+            throw std::runtime_error("Invalid --patch_size (expected 3 values)");
+
+        config.patch_size = {value[0], value[1], value[2]};
+    }
+
+    if (auto value = args.get_optional<int64_t>("--text_dim"))
+        config.text_dim = *value;
+
+    if (auto value = args.get_optional<int64_t>("--freq_dim"))
+        config.freq_dim = *value;
+
+    if (auto value = args.get_optional<int64_t>("--time_embed_hidden_dim"))
+        config.time_embed_hidden_dim = *value;
+
+    if (auto value = args.get_optional<int64_t>("--time_embed_dim"))
+        config.time_embed_dim = *value;
+
+    if (auto value = args.get_optional<int64_t>("--rope_freq_dim"))
+        config.rope_freq_dim = *value;
+
+    if (auto value = args.get_optional<float>("--rope_theta"))
+        config.rope_theta = *value;
+
+    if (auto value = args.get_optional<float>("--norm_eps"))
+        config.norm_eps = *value;
+
+    if (auto value = args.get_optional<float>("--qk_norm_eps"))
+        config.qk_norm_eps = *value;
+
+    if (auto value = args.get_optional<float>("--final_norm_eps"))
+        config.final_norm_eps = *value;
+
+    return config;
+}
+
+// The per-parameter dtype options: --dtype-default <dtype> sets the
+// base dtype (float32 by default) and every --param-dtype <pattern>=<dtype>
+// overrides it for the parameters whose path contains <pattern>. The
+// reference expresses this as the model's _keep_in_fp32_modules
+// list, which a test passes as e.g. --dtype-default bf16
+// --param-dtype proj_in=f32 --param-dtype audio_proj_in=f32 ...
+ParameterDtypes parse_param_dtypes(const ArgumentParser& args) {
+    ParameterDtypes dtypes;
+
+    if (auto value = args.get_optional<std::string>("--dtype-default"))
+        dtypes.set_default(parse_sample_dtype(*value));
+
+    for (auto& spec : args.get_many<std::string>("--param-dtype")) {
+        auto pos = spec.find('=');
+
+        if (pos == std::string::npos)
+            throw std::runtime_error("Invalid --param-dtype (expected pattern=dtype): " + spec);
+
+        dtypes.add(spec.substr(0, pos), parse_sample_dtype(spec.substr(pos + 1)));
+    }
+
+    return dtypes;
+}
+
 }
 
 class TestMiniMaxH3CLI : public TestCLI {
@@ -200,6 +299,11 @@ public:
         // 2048-object capacity.
         if (args_.get(0).rfind("AutoencoderKLMiniMaxH3Audio", 0) == 0 ||
             args_.get(0).rfind("MiniMaxH3Audio", 0) == 0)
+            return 16384;
+
+        // The transformer at the release shape (50 blocks) builds a
+        // graph of a few thousand nodes, past the default capacity.
+        if (args_.get(0) == "MiniMaxH3Transformer3DModel")
             return 16384;
 
         return TestCLI::get_graph_size();
@@ -1075,6 +1179,243 @@ public:
             return Computation<Tensor>::all(result);
         }
 
+
+        if (args_.get(0) == "MiniMaxH3RotaryPosEmbed") {
+            Computation<void> computation({&context});
+
+            auto rope_freq_dim = args_.get_optional<int64_t>("--rope_freq_dim").value_or(16);
+            auto rope_theta = args_.get_optional<float>("--rope_theta").value_or(10000.0f);
+            auto position_ids = args_.get_one<Computation<Tensor>>("--position_ids", {computation});
+
+            auto result = computation.scope([rope_freq_dim, rope_theta, &position_ids](Scope scope) -> std::vector<Tensor> {
+                MiniMaxH3RotaryPosEmbed rope(rope_freq_dim, rope_theta);
+
+                auto [cos, sin] = rope.forward(scope, *position_ids);
+
+                return {cos, sin};
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "MiniMaxH3AdaLayerNormModulation") {
+            Computation<void> computation({&context});
+
+            auto time_embed_dim = args_.get_one<int64_t>("--time_embed_dim");
+            auto hidden_size = args_.get_one<int64_t>("--hidden_size");
+            auto temb = args_.get_one<Computation<Tensor>>("--temb", {computation});
+
+            MiniMaxH3AdaLayerNormModulation model(time_embed_dim, hidden_size);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> std::vector<Tensor> {
+                auto modulation = model.forward(scope, *temb);
+
+                return {modulation[0], modulation[1], modulation[2], modulation[3], modulation[4], modulation[5]};
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "MiniMaxH3AdaLayerNormOut") {
+            Computation<void> computation({&context});
+
+            auto hidden_size = args_.get_one<int64_t>("--hidden_size");
+            auto time_embed_dim = args_.get_one<int64_t>("--time_embed_dim");
+            auto eps = args_.get_one<float>("--eps");
+
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+            auto temb = args_.get_one<Computation<Tensor>>("--temb", {computation});
+            auto timestep_indices = args_.get_one<Computation<Tensor>>("--timestep_indices", {computation});
+
+            MiniMaxH3AdaLayerNormOut model(hidden_size, time_embed_dim, eps);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states, *temb, *timestep_indices);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3Attention") {
+            Computation<void> computation({&context});
+
+            auto hidden_size = args_.get_one<int64_t>("--hidden_size");
+            auto heads = args_.get_one<int64_t>("--heads");
+            auto dim_head = args_.get_one<int64_t>("--dim_head");
+            auto qk_norm_eps = args_.get_optional<float>("--qk_norm_eps").value_or(1e-5f);
+
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3Attention model(hidden_size, heads, dim_head, qk_norm_eps);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            if (args_.get_optional<std::string>("--rotary_cos")) {
+                auto cos = args_.get_one<Computation<Tensor>>("--rotary_cos", {computation});
+                auto sin = args_.get_one<Computation<Tensor>>("--rotary_sin", {computation});
+
+                auto result = computation.scope([&](Scope scope) -> Tensor {
+                    return model.forward(scope, *hidden_states, std::make_pair(*cos, *sin));
+                });
+
+                return Computation<Tensor>::all(result);
+            }
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3TokenRefinerBlock") {
+            Computation<void> computation({&context});
+
+            auto config = parse_transformer_config(args_);
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3TokenRefinerBlock model(
+                config.hidden_size,
+                config.num_attention_heads,
+                config.attention_head_dim,
+                config.ffn_dim,
+                config.norm_eps,
+                config.qk_norm_eps
+            );
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3TokenRefiner") {
+            Computation<void> computation({&context});
+
+            auto config = parse_transformer_config(args_);
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3TokenRefiner model(
+                config.hidden_size,
+                config.num_attention_heads,
+                config.attention_head_dim,
+                config.ffn_dim,
+                config.num_refiner_layers,
+                config.norm_eps,
+                config.qk_norm_eps,
+                config.final_norm_eps
+            );
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3TransformerBlock") {
+            Computation<void> computation({&context});
+
+            auto config = parse_transformer_config(args_);
+
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+            auto temb = args_.get_one<Computation<Tensor>>("--temb", {computation});
+            auto adaln_indices = args_.get_one<Computation<Tensor>>("--adaln_indices", {computation});
+            auto rotary_cos = args_.get_one<Computation<Tensor>>("--rotary_cos", {computation});
+            auto rotary_sin = args_.get_one<Computation<Tensor>>("--rotary_sin", {computation});
+
+            MiniMaxH3TransformerBlock model(
+                config.hidden_size,
+                config.num_attention_heads,
+                config.attention_head_dim,
+                config.ffn_dim,
+                config.time_embed_dim,
+                config.norm_eps,
+                config.qk_norm_eps
+            );
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states, *temb, *adaln_indices, std::make_pair(*rotary_cos, *rotary_sin));
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3Transformer3DModel") {
+            Computation<void> computation({&context});
+
+            auto config = parse_transformer_config(args_);
+            auto dtypes = parse_param_dtypes(args_);
+
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+            auto audio_hidden_states = args_.get_one<Computation<Tensor>>("--audio_hidden_states", {computation});
+            auto encoder_hidden_states = args_.get_one<Computation<Tensor>>("--encoder_hidden_states", {computation});
+            auto timestep = args_.get_one<Computation<Tensor>>("--timestep", {computation});
+            auto timestep_indices = args_.get_one<Computation<Tensor>>("--timestep_indices", {computation});
+            auto token_tags = args_.get_one<Computation<Tensor>>("--token_tags", {computation});
+            auto position_ids = args_.get_one<Computation<Tensor>>("--position_ids", {computation});
+            auto video_indices = args_.get_one<Computation<Tensor>>("--video_indices", {computation});
+            auto audio_indices = args_.get_one<Computation<Tensor>>("--audio_indices", {computation});
+            auto text_indices = args_.get_one<Computation<Tensor>>("--text_indices", {computation});
+
+            auto model = std::make_shared<MiniMaxH3Transformer3DModel>(config, dtypes);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model->accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([model, &hidden_states, &audio_hidden_states, &encoder_hidden_states,
+                                             &timestep, &timestep_indices, &token_tags, &position_ids,
+                                             &video_indices, &audio_indices, &text_indices](Scope scope) -> std::vector<Tensor> {
+                auto [video_output, audio_output] = model->forward(
+                    scope,
+                    *hidden_states,
+                    *audio_hidden_states,
+                    *encoder_hidden_states,
+                    *timestep,
+                    *timestep_indices,
+                    *token_tags,
+                    *position_ids,
+                    *video_indices,
+                    *audio_indices,
+                    *text_indices
+                );
+
+                return {video_output, audio_output};
+            });
+
+            return result;
+        }
         throw std::runtime_error("Unknown command: " + args_.get(0));
     }
 };

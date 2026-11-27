@@ -1,5 +1,6 @@
 #include "nn/Linear.hpp"
 #include "nn/Parameter.hpp"
+#include "diffusers/models/attention/DtypeCast.hpp"
 #include "ggml/Context.hpp"
 
 Linear::Linear(
@@ -27,7 +28,10 @@ Tensor Linear::forward(Scope scope, Tensor x) {
     if (bias_) {
         auto b = bias()->forward(scope);
 
-        y = scope.runtime().add(y, *b);
+        // The mul_mat result is float32 (ggml accumulates in float32);
+        // expand a stored-dtype (e.g. bfloat16) bias losslessly before
+        // the add, which the elementwise kernels take same-typed.
+        y = scope.runtime().add(y, *to_dtype(scope, b, y->type));
     }
 
     Tensor::Shape shape = x.shape();

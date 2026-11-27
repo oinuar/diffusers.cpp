@@ -1,5 +1,6 @@
 #include "nn/modules/normalization/RMSNorm.hpp"
 #include "nn/Parameter.hpp"
+#include "diffusers/models/attention/DtypeCast.hpp"
 #include "ggml/Context.hpp"
 
 RMSNorm::RMSNorm(int64_t dim, float eps, bool elementwise_affine, std::shared_ptr<Parameter> weight)
@@ -15,7 +16,7 @@ Tensor RMSNorm::forward(Scope scope, Tensor x) {
     if (elementwise_affine_) {
         auto weight = std::static_pointer_cast<Parameter>(modules["weight"]);
 
-        x = x * weight->forward(scope);
+        x = x * to_dtype(scope, weight->forward(scope), x.dtype());
     }
 
     return x;

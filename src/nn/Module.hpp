@@ -20,6 +20,10 @@ public:
         return modules;
     }
 
+    Children& children() {
+        return modules;
+    }
+
 protected:
     Children modules;
 };
