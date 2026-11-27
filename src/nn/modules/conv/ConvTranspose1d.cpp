@@ -155,7 +155,9 @@ Tensor ConvTranspose1d::forward(Scope scope, Tensor x) {
 
         auto x_u2 = x_u.pad({left, right});
 
-        auto conv = scope.runtime().conv_1d(
+        // conv_1d_precise: the fp32-precise form (see Conv1d for why
+        // the plain conv_1d is not used).
+        auto conv = scope.runtime().conv_1d_precise(
             *kernel,
             *x_u2,
             1,

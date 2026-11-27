@@ -13,6 +13,18 @@
 #include "diffusers/models/autoencoders/minimax_h3/AutoencoderKLMiniMaxH3.hpp"
 #include "nn/modules/conv/Conv3d.hpp"
 #include "diffusers/schedulers/scheduling_minimax_h3/MiniMaxH3Scheduler.hpp"
+#include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioActivation1d.hpp"
+#include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioAttnProjection.hpp"
+#include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioCausalAttention.hpp"
+#include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioEncoder.hpp"
+#include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioEncoderBlock.hpp"
+#include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioGeGluMlp.hpp"
+#include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioLowPassFilter1d.hpp"
+#include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioResidualUnit.hpp"
+#include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioSnake1d.hpp"
+#include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioSnakeBeta.hpp"
+#include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioUpSample1d.hpp"
+#include "diffusers/models/autoencoders/minimax_h3_audio/AutoencoderKLMiniMaxH3Audio.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -596,6 +608,312 @@ public:
             });
 
             return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3AudioSnake1d") {
+            Computation<void> computation({&context});
+
+            auto channels = args_.get_one<int64_t>("--channels");
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3AudioSnake1d model(channels);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3AudioSnakeBeta") {
+            Computation<void> computation({&context});
+
+            auto channels = args_.get_one<int64_t>("--channels");
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3AudioSnakeBeta model(channels);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3AudioLowPassFilter1d") {
+            Computation<void> computation({&context});
+
+            auto cutoff = args_.get_one<float>("--cutoff");
+            auto half_width = args_.get_one<float>("--half_width");
+            auto stride = args_.get_one<int64_t>("--stride");
+            auto kernel_size = args_.get_one<int64_t>("--kernel_size");
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3AudioLowPassFilter1d model(cutoff, half_width, stride, kernel_size);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3AudioUpSample1d") {
+            Computation<void> computation({&context});
+
+            auto ratio = args_.get_one<int64_t>("--ratio");
+            auto kernel_size = args_.get_one<int64_t>("--kernel_size");
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3AudioUpSample1d model(ratio, kernel_size);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3AudioDownSample1d") {
+            Computation<void> computation({&context});
+
+            auto ratio = args_.get_one<int64_t>("--ratio");
+            auto kernel_size = args_.get_one<int64_t>("--kernel_size");
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3AudioDownSample1d model(ratio, kernel_size);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3AudioActivation1d") {
+            Computation<void> computation({&context});
+
+            auto channels = args_.get_one<int64_t>("--channels");
+            auto activation = args_.get_one<std::string>("--activation");
+            auto ratio = args_.get_optional<int64_t>("--ratio").value_or(2);
+            auto kernel_size = args_.get_optional<int64_t>("--kernel_size").value_or(12);
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3AudioActivation1d::Activation kind;
+
+            if (activation == "snake1d")
+                kind = MiniMaxH3AudioActivation1d::Activation::Snake1d;
+            else if (activation == "snake_beta")
+                kind = MiniMaxH3AudioActivation1d::Activation::SnakeBeta;
+            else
+                throw std::runtime_error("Unknown activation: '" + activation + "'");
+
+            MiniMaxH3AudioActivation1d model(channels, kind, ratio, kernel_size);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3AudioResidualUnit") {
+            Computation<void> computation({&context});
+
+            auto dim = args_.get_one<int64_t>("--dim");
+            auto dilation = args_.get_one<int64_t>("--dilation");
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3AudioResidualUnit model(dim, dilation);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3AudioEncoderBlock") {
+            Computation<void> computation({&context});
+
+            auto dim = args_.get_one<int64_t>("--dim");
+            auto stride = args_.get_one<int64_t>("--stride");
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3AudioEncoderBlock model(dim, stride);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3AudioEncoder") {
+            Computation<void> computation({&context});
+
+            auto d_model = args_.get_one<int64_t>("--d_model");
+            auto strides = args_.get_many<int64_t>("--strides");
+            auto d_latent = args_.get_one<int64_t>("--d_latent");
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3AudioEncoder model(d_model, strides, d_latent);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3AudioGeGluMlp") {
+            Computation<void> computation({&context});
+
+            auto in_features = args_.get_one<int64_t>("--in_features");
+            auto hidden_features = args_.get_one<int64_t>("--hidden_features");
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3AudioGeGluMlp model(in_features, hidden_features);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3AudioCausalAttention") {
+            Computation<void> computation({&context});
+
+            auto in_dim = args_.get_one<int64_t>("--in_dim");
+            auto out_dim = args_.get_one<int64_t>("--out_dim");
+            auto num_heads = args_.get_one<int64_t>("--num_heads");
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3AudioCausalAttention model(in_dim, out_dim, num_heads);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3AudioAttnProjection") {
+            Computation<void> computation({&context});
+
+            auto in_dim = args_.get_one<int64_t>("--in_dim");
+            auto out_dim = args_.get_one<int64_t>("--out_dim");
+            auto num_heads = args_.get_one<int64_t>("--num_heads");
+            auto mlp_ratio = args_.get_optional<int64_t>("--mlp_ratio").value_or(2);
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3AudioAttnProjection model(in_dim, out_dim, num_heads, mlp_ratio);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "AutoencoderKLMiniMaxH3Audio_encode") {
+            Computation<void> computation({&context});
+
+            auto config = AutoencoderKLMiniMaxH3Audio::Config();
+
+            if (auto value = args_.get_optional<int64_t>("--encoder_dim"))
+                config.encoder_dim = *value;
+
+            if (auto value = args_.get_many<int64_t>("--encoder_rates"); !value.empty())
+                config.encoder_rates = std::move(value);
+
+            if (auto value = args_.get_optional<int64_t>("--latent_dim"))
+                config.latent_dim = *value;
+
+            if (auto value = args_.get_optional<int64_t>("--latent_channels"))
+                config.latent_channels = *value;
+
+            if (auto value = args_.get_optional<int64_t>("--num_attention_heads"))
+                config.num_attention_heads = *value;
+
+            auto sample = args_.get_one<Computation<Tensor>>("--sample", {computation});
+
+            auto model = std::make_shared<AutoencoderKLMiniMaxH3Audio>(config);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model->accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([model, &sample](Scope scope) -> std::vector<Tensor> {
+                auto posterior = model->encode(scope, *sample);
+
+                // The two posterior heads: mean / logs (log std).
+                return {posterior.mean(), posterior.logs()};
+            });
+
+            return result;
         }
 
         throw std::runtime_error("Unknown command: " + args_.get(0));

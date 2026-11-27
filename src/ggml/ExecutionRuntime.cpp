@@ -878,6 +878,67 @@ ggml_tensor * ExecutionRuntime::conv_1d(
     return ggml_conv_1d(*Scope::context(), a, b, s0, p0, d0);
 }
 
+ggml_tensor * ExecutionRuntime::conv_1d_precise(
+    ggml_tensor* a,
+    ggml_tensor* b,
+    int s0,
+    int p0,
+    int d0)
+{
+    // ggml_conv_1d downcasts the im2col to F16 for F32 weights (the
+    // dot product then rounds both operands to F16); reproduce its
+    // IM2COL + MUL_MAT composition with the im2col in the weight's
+    // own dtype so an F32 convolution keeps fp32 precision.
+    const auto ctx = *Scope::context();
+    const auto im2col_type =
+        a->type == GGML_TYPE_F32 ? GGML_TYPE_F32
+      : a->type == GGML_TYPE_BF16 ? GGML_TYPE_F32
+      : GGML_TYPE_F16;
+
+    auto im2col = ggml_im2col(ctx, a, b, s0, 0, p0, 0, d0, 0, false, im2col_type);
+
+    auto result = ggml_mul_mat(
+        ctx,
+        ggml_reshape_2d(ctx, im2col, im2col->ne[0], (im2col->ne[2] * im2col->ne[1])),
+        ggml_reshape_2d(ctx, a, (a->ne[0] * a->ne[1]), a->ne[2]));
+
+    return ggml_reshape_3d(ctx, result, im2col->ne[1], a->ne[2], im2col->ne[2]);
+}
+
+ggml_tensor * ExecutionRuntime::conv_1d_dw(
+    ggml_tensor* a,
+    ggml_tensor* b,
+    int s0,
+    int p0,
+    int d0)
+{
+    return ggml_conv_1d_dw(*Scope::context(), a, b, s0, p0, d0);
+}
+
+ggml_tensor * ExecutionRuntime::conv_1d_dw_precise(
+    ggml_tensor* a,
+    ggml_tensor* b,
+    int s0,
+    int p0,
+    int d0)
+{
+    // The depthwise form of conv_1d_precise (see there for the dtype
+    // rationale).
+    const auto ctx = *Scope::context();
+    const auto im2col_type =
+        a->type == GGML_TYPE_F32 ? GGML_TYPE_F32
+      : a->type == GGML_TYPE_BF16 ? GGML_TYPE_F32
+      : GGML_TYPE_F16;
+
+    auto new_b = ggml_reshape_4d(ctx, b, b->ne[0], 1, b->ne[1], b->ne[2]);
+
+    auto im2col = ggml_im2col(ctx, a, new_b, s0, 0, p0, 0, d0, 0, false, im2col_type);
+
+    auto result = ggml_mul_mat(ctx, im2col, a);
+
+    return ggml_reshape_3d(ctx, result, result->ne[0], result->ne[2], 1);
+}
+
 ggml_tensor * ExecutionRuntime::conv_transpose_1d(
     ggml_tensor* a,
     ggml_tensor* b,

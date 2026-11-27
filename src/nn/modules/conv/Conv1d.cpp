@@ -48,7 +48,10 @@ Tensor Conv1d::forward(Scope scope, Tensor x) {
 
     const auto out_channels = weight.shape()[0];
 
-    auto conv = scope.runtime().conv_1d(
+    // conv_1d_precise keeps the im2col in the weight's dtype: ggml's
+    // conv_1d downcasts it to F16 for F32 weights, losing the fp32
+    // precision the Python reference (and the tests) expect.
+    auto conv = scope.runtime().conv_1d_precise(
         *weight,
         *x,
         stride_,

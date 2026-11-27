@@ -300,6 +300,43 @@ public:
         int p0,
         int d0) = 0;
 
+    // ggml_conv_1d with the im2col kept in the weight's own dtype:
+    // ggml_conv_1d downcasts the im2col to F16 for F32 weights (the
+    // dot product then rounds both operands to F16, losing the 10
+    // mantissa bits of the fp32 path); this keeps an F32 weight's
+    // input in F32. a is the kernel [K, IC, OC] (the checkpoint's
+    // (OC, IC, K) tensor), b the input [L, IC] (a matrix);
+    // out = [L', OC, 1] with L' = (L + 2*p - d*(K - 1) - 1)/s + 1.
+    virtual ggml_tensor * conv_1d_precise(
+        ggml_tensor* a,
+        ggml_tensor* b,
+        int s0,
+        int p0,
+        int d0) = 0;
+
+    // ggml_conv_1d_dw: the depthwise (groups = IC) form of
+    // ggml_conv_1d: a is the kernel [K, 1, IC] (the checkpoint's
+    // (IC, 1, K) tensor, one tap per input channel), b the input
+    // [L, IC] (a matrix); out = [L', IC, 1] with
+    // L' = (L + 2*p - d*(K - 1) - 1)/s + 1.
+    virtual ggml_tensor * conv_1d_dw(
+        ggml_tensor* a,
+        ggml_tensor* b,
+        int s0,
+        int p0,
+        int d0) = 0;
+
+    // The depthwise (groups = IC) form of conv_1d_precise: a is the
+    // kernel [K, 1, IC] (the checkpoint's (IC, 1, K) tensor, one tap
+    // per input channel), b the input [L, IC] (a matrix);
+    // out = [L', IC, 1] with L' = (L + 2*p - d*(K - 1) - 1)/s + 1.
+    virtual ggml_tensor * conv_1d_dw_precise(
+        ggml_tensor* a,
+        ggml_tensor* b,
+        int s0,
+        int p0,
+        int d0) = 0;
+
     // ggml_conv_transpose_1d: a is the kernel [K, OC, IC] (the
     // checkpoint's (IC, OC, K) tensor), b the input [L, IC] (a matrix);
     // out = [L', OC, 1, 1] with L' = (L - 1)*s - 2*p + d*(K - 1) + 1.

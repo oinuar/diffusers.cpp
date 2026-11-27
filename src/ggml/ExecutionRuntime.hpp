@@ -341,6 +341,27 @@ public:
         int p0,
         int d0) override;
 
+    ggml_tensor * conv_1d_precise(
+        ggml_tensor* a,
+        ggml_tensor* b,
+        int s0,
+        int p0,
+        int d0) override;
+
+    ggml_tensor * conv_1d_dw(
+        ggml_tensor* a,
+        ggml_tensor* b,
+        int s0,
+        int p0,
+        int d0) override;
+
+    ggml_tensor * conv_1d_dw_precise(
+        ggml_tensor* a,
+        ggml_tensor* b,
+        int s0,
+        int p0,
+        int d0) override;
+
     ggml_tensor * conv_transpose_1d(
         ggml_tensor* a,
         ggml_tensor* b,

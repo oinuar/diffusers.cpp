@@ -1243,6 +1243,15 @@ Tensor Tensor::sum(int64_t dim, bool keepdim) const {
     // GGML sum_rows reduces ne0 (fastest dimension).
     auto y = Tensor(Scope::runtime().sum_rows(*x), out);
 
+    // ggml_sum_rows() keeps the reduced dimension as a leading 1 in the
+    // output's ne, which collapses the subsequent strides (nb[1] == nb[0]).
+    // The logical shape above removes the reduced dimension entirely, so
+    // view-family ops that copy the raw nb[] (narrow, views) would misread
+    // such a tensor. Re-materialize the fresh contiguous buffer with the
+    // logical shape so the ggml ne[] and the wrapper shape agree.
+    if (out.rank() > 0)
+        y = y.reshape(out);
+
     if (keepdim)
         y = y.unsqueeze(dim);
 
