@@ -5,7 +5,11 @@
 #include "diffusers/models/autoencoders/minimax_h3/MiniMaxH3VideoDownsample3d.hpp"
 #include "diffusers/models/autoencoders/minimax_h3/MiniMaxH3VideoEncoder3d.hpp"
 #include "diffusers/models/autoencoders/minimax_h3/MiniMaxH3VideoGroupNorm.hpp"
+#include "diffusers/models/autoencoders/minimax_h3/MiniMaxH3VideoRotaryPosEmbed.hpp"
+#include "diffusers/models/autoencoders/minimax_h3/MiniMaxH3VideoAttention.hpp"
+#include "diffusers/models/autoencoders/minimax_h3/MiniMaxH3VideoTransformerBlock.hpp"
 #include "diffusers/models/autoencoders/minimax_h3/MiniMaxH3VideoResnetBlock3d.hpp"
+#include "diffusers/models/autoencoders/minimax_h3/MiniMaxH3VideoViTDecoder3d.hpp"
 #include "nn/modules/conv/Conv3d.hpp"
 #include "diffusers/schedulers/scheduling_minimax_h3/MiniMaxH3Scheduler.hpp"
 
@@ -332,6 +336,141 @@ public:
 
             return Computation<Tensor>::all(result);
         }
+
+        if (args_.get(0) == "MiniMaxH3VideoRotaryPosEmbed") {
+            Computation<void> computation({&context});
+
+            auto dim = args_.get_one<int64_t>("--dim");
+            auto theta = args_.get_optional<float>("--theta").value_or(100.0f);
+            auto num_axes = args_.get_optional<int64_t>("--num_axes").value_or(3);
+            auto position_ids = args_.get_one<Computation<Tensor>>("--position_ids", {computation});
+
+            MiniMaxH3VideoRotaryPosEmbed model(dim, theta, num_axes);
+
+            auto result = computation.scope([&](Scope scope) -> std::vector<Tensor> {
+                auto [cos, sin] = model.forward(scope, *position_ids);
+
+                return {cos, sin};
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "MiniMaxH3VideoAttention") {
+            Computation<void> computation({&context});
+
+            auto dim = args_.get_one<int64_t>("--dim");
+            auto heads = args_.get_one<int64_t>("--heads");
+            auto dim_head = args_.get_one<int64_t>("--dim_head");
+            auto eps = args_.get_optional<float>("--eps").value_or(1e-5f);
+            auto bias = args_.get_optional<bool>("--bias").value_or(true);
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3VideoAttention model(dim, heads, dim_head, eps, bias);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            if (args_.get_optional<std::string>("--rotary_cos")) {
+                auto cos = args_.get_one<Computation<Tensor>>("--rotary_cos", {computation});
+                auto sin = args_.get_one<Computation<Tensor>>("--rotary_sin", {computation});
+
+                auto result = computation.scope([&](Scope scope) -> Tensor {
+                    return model.forward(scope, *hidden_states, std::make_pair(*cos, *sin));
+                });
+
+                return Computation<Tensor>::all(result);
+            }
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3VideoTransformerBlock") {
+            Computation<void> computation({&context});
+
+            auto dim = args_.get_one<int64_t>("--dim");
+            auto heads = args_.get_one<int64_t>("--heads");
+            auto dim_head = args_.get_one<int64_t>("--dim_head");
+            auto ffn_mult = args_.get_optional<int64_t>("--ffn_mult").value_or(4);
+            auto eps = args_.get_optional<float>("--eps").value_or(1e-5f);
+            auto bias = args_.get_optional<bool>("--bias").value_or(true);
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3VideoTransformerBlock model(dim, heads, dim_head, ffn_mult, eps, bias);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            if (args_.get_optional<std::string>("--rotary_cos")) {
+                auto cos = args_.get_one<Computation<Tensor>>("--rotary_cos", {computation});
+                auto sin = args_.get_one<Computation<Tensor>>("--rotary_sin", {computation});
+
+                auto result = computation.scope([&](Scope scope) -> Tensor {
+                    return model.forward(scope, *hidden_states, std::make_pair(*cos, *sin));
+                });
+
+                return Computation<Tensor>::all(result);
+            }
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3VideoViTDecoder3d") {
+            Computation<void> computation({&context});
+
+            auto in_channels = args_.get_optional<int64_t>("--in_channels").value_or(24);
+            auto out_channels = args_.get_optional<int64_t>("--out_channels").value_or(3);
+            auto patch_size = args_.get_optional<int64_t>("--patch_size").value_or(16);
+            auto patch_size_t = args_.get_optional<int64_t>("--patch_size_t").value_or(4);
+            auto num_layers = args_.get_optional<int64_t>("--num_layers").value_or(36);
+            auto num_attention_heads = args_.get_optional<int64_t>("--num_attention_heads").value_or(32);
+            auto attention_head_dim = args_.get_optional<int64_t>("--attention_head_dim").value_or(64);
+            auto num_register_tokens = args_.get_optional<int64_t>("--num_register_tokens").value_or(4);
+            auto ffn_mult = args_.get_optional<int64_t>("--ffn_mult").value_or(4);
+            auto rope_theta = args_.get_optional<float>("--rope_theta").value_or(100.0f);
+            auto rope_dim_ratio = args_.get_optional<float>("--rope_dim_ratio").value_or(0.75f);
+            auto norm_eps = args_.get_optional<float>("--norm_eps").value_or(1e-5f);
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            MiniMaxH3VideoViTDecoder3d model(
+                in_channels,
+                out_channels,
+                patch_size,
+                patch_size_t,
+                num_layers,
+                num_attention_heads,
+                attention_head_dim,
+                num_register_tokens,
+                ffn_mult,
+                rope_theta,
+                rope_dim_ratio,
+                norm_eps
+            );
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
         throw std::runtime_error("Unknown command: " + args_.get(0));
     }
 };
