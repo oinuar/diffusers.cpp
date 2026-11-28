@@ -35,6 +35,16 @@
 #include "diffusers/models/transformers/minimax_h3/MiniMaxH3TokenRefinerBlock.hpp"
 #include "diffusers/models/transformers/minimax_h3/MiniMaxH3TransformerBlock.hpp"
 #include "diffusers/models/transformers/minimax_h3/MiniMaxH3Transformer3DModel.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLTextCausalMask.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLTextConfig.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLTextDecoderLayer.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLTextAttention.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLTextMLP.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLTextModel.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLTextRMSNorm.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLTextRotaryEmbedding.hpp"
+#include "nn/attention/ScaledDotProductAttention.hpp"
+#include "nn/attention/FlashAttentionOp.hpp"
 #include "nn/ParameterDtypes.hpp"
 
 #include <nlohmann/json.hpp>
@@ -1416,6 +1426,220 @@ public:
 
             return result;
         }
+        if (args_.get(0) == "Qwen3VLTextRotaryEmbedding") {
+            Computation<void> computation({&context});
+
+            auto head_dim = args_.get_one<int64_t>("--head_dim");
+            auto rope_theta = args_.get_optional<float>("--rope_theta").value_or(5000000.0f);
+            auto mrope_section = args_.get_many<int64_t>("--mrope_section");
+
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
+            auto position_ids = args_.get_one<Computation<Tensor>>("--position_ids", {computation, Tensor::DType<int32_t>::value});
+
+            if (mrope_section.size() != 3)
+                throw std::runtime_error("--mrope_section must have three (t, h, w) entries");
+
+            Qwen3VLTextRotaryEmbedding model(head_dim, rope_theta, mrope_section);
+
+            auto result = computation.scope([&](Scope scope) -> std::vector<Tensor> {
+                auto [cosines, sines] = model.forward(scope, *x, *position_ids);
+                return {cosines, sines};
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "Qwen3VLTextRMSNorm") {
+            Computation<void> computation({&context});
+
+            auto hidden_size = args_.get_one<int64_t>("--hidden_size");
+            auto eps = args_.get_optional<float>("--eps").value_or(1e-06f);
+
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            Qwen3VLTextRMSNorm model(hidden_size, eps);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "Qwen3VLTextMLP") {
+            Computation<void> computation({&context});
+
+            auto hidden_size = args_.get_one<int64_t>("--hidden_size");
+            auto intermediate_size = args_.get_one<int64_t>("--intermediate_size");
+
+            Qwen3VLTextConfig config;
+            config.hidden_size = hidden_size;
+            config.intermediate_size = intermediate_size;
+
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            Qwen3VLTextMLP model(config);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "Qwen3VLTextAttention") {
+            Computation<void> computation({&context});
+
+            Qwen3VLTextConfig config;
+            config.hidden_size = args_.get_one<int64_t>("--hidden_size");
+            config.num_attention_heads = args_.get_one<int64_t>("--num_attention_heads");
+            config.num_key_value_heads = args_.get_one<int64_t>("--num_key_value_heads");
+            config.head_dim = args_.get_one<int64_t>("--head_dim");
+            config.rms_norm_eps = args_.get_optional<float>("--rms_norm_eps").value_or(1e-06f);
+            config.attention_bias = args_.get_optional<bool>("--attention_bias").value_or(false);
+
+            auto layer_idx = args_.get_one<int>("--layer_idx");
+
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+            auto rotary_cos = args_.get_one<Computation<Tensor>>("--rotary_cos", {computation});
+            auto rotary_sin = args_.get_one<Computation<Tensor>>("--rotary_sin", {computation});
+
+            Qwen3VLTextAttention<ScaledDotProductAttention<FlashAttentionOp>> model(config, layer_idx);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto seq_len = (*hidden_states).shape()[1];
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                // The reference's no-padding causal mask.
+                auto mask = create_qwen3vl_text_causal_mask(scope, seq_len);
+                return model.forward(scope, *hidden_states, {*rotary_cos, *rotary_sin}, mask);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "Qwen3VLTextDecoderLayer") {
+            Computation<void> computation({&context});
+
+            Qwen3VLTextConfig config;
+            config.hidden_size = args_.get_one<int64_t>("--hidden_size");
+            config.intermediate_size = args_.get_one<int64_t>("--intermediate_size");
+            config.num_attention_heads = args_.get_one<int64_t>("--num_attention_heads");
+            config.num_key_value_heads = args_.get_one<int64_t>("--num_key_value_heads");
+            config.head_dim = args_.get_one<int64_t>("--head_dim");
+            config.rms_norm_eps = args_.get_optional<float>("--rms_norm_eps").value_or(1e-06f);
+            config.attention_bias = args_.get_optional<bool>("--attention_bias").value_or(false);
+
+            auto layer_idx = args_.get_one<int>("--layer_idx");
+
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+            auto rotary_cos = args_.get_one<Computation<Tensor>>("--rotary_cos", {computation});
+            auto rotary_sin = args_.get_one<Computation<Tensor>>("--rotary_sin", {computation});
+
+            Qwen3VLTextDecoderLayer model(config, layer_idx);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto seq_len = (*hidden_states).shape()[1];
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                // The reference's no-padding causal mask.
+                auto mask = create_qwen3vl_text_causal_mask(scope, seq_len);
+                return model.forward(scope, *hidden_states, {*rotary_cos, *rotary_sin}, mask);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "Qwen3VLTextModel") {
+            Computation<void> computation({&context});
+
+            Qwen3VLTextConfig config;
+            config.vocab_size = args_.get_one<int64_t>("--vocab_size");
+            config.hidden_size = args_.get_one<int64_t>("--hidden_size");
+            config.intermediate_size = args_.get_one<int64_t>("--intermediate_size");
+            config.num_hidden_layers = args_.get_one<int64_t>("--num_hidden_layers");
+            config.num_attention_heads = args_.get_one<int64_t>("--num_attention_heads");
+            config.num_key_value_heads = args_.get_one<int64_t>("--num_key_value_heads");
+            config.head_dim = args_.get_one<int64_t>("--head_dim");
+            config.rope_theta = args_.get_optional<float>("--rope_theta").value_or(5000000.0f);
+            config.rms_norm_eps = args_.get_optional<float>("--rms_norm_eps").value_or(1e-06f);
+            config.attention_bias = args_.get_optional<bool>("--attention_bias").value_or(false);
+
+            if (auto value = args_.get_optional<int64_t>("--pad_token_id"))
+                config.pad_token_id = *value;
+
+            if (auto section = args_.get_many<int64_t>("--mrope_section"); !section.empty())
+                config.mrope_section = std::move(section);
+
+            auto input_ids = args_.get_optional<Computation<Tensor>>("--input_ids", {computation, Tensor::DType<int32_t>::value});
+            auto inputs_embeds = args_.get_optional<Computation<Tensor>>("--inputs_embeds", {computation});
+            auto position_ids = args_.get_optional<Computation<Tensor>>("--position_ids", {computation, Tensor::DType<int32_t>::value});
+            auto attention_mask = args_.get_optional<Computation<Tensor>>("--attention_mask", {computation});
+            auto visual_positions = args_.get_optional<Computation<Tensor>>("--visual_positions", {computation, Tensor::DType<int32_t>::value});
+            auto deepstack_embeds = args_.get_many<Computation<Tensor>>("--deepstack_embed", {computation});
+            auto extract_layer_hidden_states = args_.get_many<size_t>("--extract_layer_hidden_state");
+
+            Qwen3VLTextModel model(config);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> std::vector<Tensor> {
+                std::map<size_t, Tensor> extract_hidden_states;
+
+                for (auto& idx : extract_layer_hidden_states)
+                    extract_hidden_states[idx] = Tensor();
+
+                std::vector<Tensor> deepstack;
+
+                for (auto& embed : deepstack_embeds)
+                    deepstack.push_back(*embed);
+
+                auto output = model.forward(
+                    scope,
+                    input_ids ? std::make_optional(**input_ids) : std::nullopt,
+                    inputs_embeds ? std::make_optional(**inputs_embeds) : std::nullopt,
+                    position_ids ? std::make_optional(**position_ids) : std::nullopt,
+                    attention_mask ? std::make_optional(**attention_mask) : std::nullopt,
+                    visual_positions ? std::make_optional(**visual_positions) : std::nullopt,
+                    deepstack,
+                    extract_layer_hidden_states.empty() ? nullptr : &extract_hidden_states);
+
+                if (!extract_layer_hidden_states.empty()) {
+                    std::vector<Tensor> hidden_states;
+
+                    for (auto& [_, tensor] : extract_hidden_states)
+                        hidden_states.push_back(tensor);
+
+                    return hidden_states;
+                }
+
+                return {output};
+            });
+
+            return result;
+        }
+
         throw std::runtime_error("Unknown command: " + args_.get(0));
     }
 };
