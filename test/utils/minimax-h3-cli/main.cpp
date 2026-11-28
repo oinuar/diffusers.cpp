@@ -43,6 +43,17 @@
 #include "transformers/models/qwen3_vl/Qwen3VLTextModel.hpp"
 #include "transformers/models/qwen3_vl/Qwen3VLTextRMSNorm.hpp"
 #include "transformers/models/qwen3_vl/Qwen3VLTextRotaryEmbedding.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLForConditionalGeneration.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLModel.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLVisionAttention.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLVisionBlock.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLVisionConfig.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLVisionMLP.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLVisionModel.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLVisionPatchEmbed.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLVisionPatchMerger.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLVisionRotaryEmbedding.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLVisionUtils.hpp"
 #include "nn/attention/ScaledDotProductAttention.hpp"
 #include "nn/attention/FlashAttentionOp.hpp"
 #include "nn/ParameterDtypes.hpp"
@@ -64,6 +75,41 @@ ggml_type parse_sample_dtype(const std::string& dtype) {
         return GGML_TYPE_BF16;
 
     throw std::runtime_error("Unsupported sample dtype: '" + dtype + "'");
+}
+
+std::vector<std::array<int64_t, 3>> parse_grid_thw(const std::vector<int64_t>& values, const std::string& option) {
+    if (values.size() % 3 != 0)
+        throw std::runtime_error(option + " must hold (t, h, w) triples");
+
+    std::vector<std::array<int64_t, 3>> grids(values.size() / 3);
+
+    for (size_t i = 0; i < grids.size(); ++i)
+        grids[i] = {values[3 * i], values[3 * i + 1], values[3 * i + 2]};
+
+    return grids;
+}
+
+Qwen3VLVisionConfig parse_vision_config(const ArgumentParser& args) {
+    Qwen3VLVisionConfig config;
+    config.depth = args.get_one<int64_t>("--vision_depth");
+    config.hidden_size = args.get_one<int64_t>("--vision_hidden_size");
+    config.intermediate_size = args.get_one<int64_t>("--vision_intermediate_size");
+    config.num_heads = args.get_one<int64_t>("--vision_num_heads");
+    config.in_channels = args.get_optional<int64_t>("--vision_in_channels").value_or(3);
+    config.patch_size = args.get_optional<int64_t>("--vision_patch_size").value_or(16);
+    config.temporal_patch_size = args.get_optional<int64_t>("--vision_temporal_patch_size").value_or(2);
+    config.spatial_merge_size = args.get_optional<int64_t>("--vision_spatial_merge_size").value_or(2);
+    config.num_position_embeddings = args.get_one<int64_t>("--vision_num_position_embeddings");
+    config.out_hidden_size = args.get_one<int64_t>("--vision_out_hidden_size");
+    config.rope_theta = args.get_optional<float>("--vision_rope_theta").value_or(10000.0f);
+
+    if (auto indexes = args.get_many<int64_t>("--vision_deepstack_index"); !indexes.empty()) {
+        // The option replaces the config's defaults (the released
+        // tower's [8, 16, 24]), not appends to them.
+        config.deepstack_visual_indexes = std::move(indexes);
+    }
+
+    return config;
 }
 
 // The VAE-level 1x1x1 quant_conv (a plain Conv3d, no causal wrapper)
@@ -1633,6 +1679,368 @@ public:
 
                     return hidden_states;
                 }
+
+                return {output};
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "Qwen3VLVisionInterp") {
+            Computation<void> computation({&context});
+
+            auto grid_thw = parse_grid_thw(args_.get_many<int64_t>("--grid_thw"), "--grid_thw");
+            auto num_grid_per_side = args_.get_one<int64_t>("--num_grid_per_side");
+            auto spatial_merge_size = args_.get_one<int64_t>("--spatial_merge_size");
+
+            auto [indices, weights] = qwen3vl_vision::interpolation_indices_and_weights(grid_thw, num_grid_per_side, spatial_merge_size);
+
+            auto num_patches = (int64_t)indices.size() / 4;
+
+            auto result = computation.scope([&](Scope scope) -> std::vector<Tensor> {
+                return {
+                    scope.context().create<int32_t>({num_patches, 4}, [indices](std::mt19937&) { return indices; }),
+                    scope.context().create<float>({num_patches, 4}, [weights](std::mt19937&) { return weights; }),
+                };
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "Qwen3VLVisionRotaryEmbedding") {
+            Computation<void> computation({&context});
+
+            Qwen3VLVisionConfig config;
+            config.hidden_size = args_.get_one<int64_t>("--vision_hidden_size");
+            config.num_heads = args_.get_one<int64_t>("--vision_num_heads");
+            config.rope_theta = args_.get_optional<float>("--vision_rope_theta").value_or(10000.0f);
+
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
+            auto position_ids = args_.get_one<Computation<Tensor>>("--position_ids", {computation, Tensor::DType<int32_t>::value});
+
+            Qwen3VLVisionRotaryEmbedding model(config);
+
+            auto result = computation.scope([&](Scope scope) -> std::vector<Tensor> {
+                auto [cosines, sines] = model.forward(scope, *x, *position_ids);
+                return {cosines, sines};
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "Qwen3VLVisionMLP") {
+            Computation<void> computation({&context});
+
+            Qwen3VLVisionConfig config;
+            config.hidden_size = args_.get_one<int64_t>("--vision_hidden_size");
+            config.intermediate_size = args_.get_one<int64_t>("--vision_intermediate_size");
+
+            auto hidden_states = args_.get_one<Computation<Tensor>>("--hidden_states", {computation});
+
+            Qwen3VLVisionMLP model(config);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *hidden_states);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "Qwen3VLVisionPatchEmbed") {
+            Computation<void> computation({&context});
+
+            Qwen3VLVisionConfig config;
+            config.in_channels = args_.get_one<int64_t>("--vision_in_channels");
+            config.temporal_patch_size = args_.get_one<int64_t>("--vision_temporal_patch_size");
+            config.patch_size = args_.get_one<int64_t>("--vision_patch_size");
+            config.hidden_size = args_.get_one<int64_t>("--vision_hidden_size");
+
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
+
+            Qwen3VLVisionPatchEmbed model(config);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *x);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "Qwen3VLVisionPatchMerger") {
+            Computation<void> computation({&context});
+
+            Qwen3VLVisionConfig config;
+            config.hidden_size = args_.get_one<int64_t>("--vision_hidden_size");
+            config.spatial_merge_size = args_.get_optional<int64_t>("--vision_spatial_merge_size").value_or(2);
+            config.out_hidden_size = args_.get_one<int64_t>("--vision_out_hidden_size");
+
+            auto use_postshuffle_norm = args_.get_optional<bool>("--use_postshuffle_norm").value_or(false);
+
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
+
+            Qwen3VLVisionPatchMerger model(config, use_postshuffle_norm);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *x);
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "Qwen3VLVisionAttention") {
+            Computation<void> computation({&context});
+
+            Qwen3VLVisionConfig config;
+            config.hidden_size = args_.get_one<int64_t>("--vision_hidden_size");
+            config.num_heads = args_.get_one<int64_t>("--vision_num_heads");
+
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
+            auto cu_seqlens = args_.get_many<int32_t>("--cu_seqlen");
+            auto rotary_cos = args_.get_one<Computation<Tensor>>("--rotary_cos", {computation});
+            auto rotary_sin = args_.get_one<Computation<Tensor>>("--rotary_sin", {computation});
+
+            Qwen3VLVisionAttention model(config);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *x, cu_seqlens, {*rotary_cos, *rotary_sin});
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "Qwen3VLVisionBlock") {
+            Computation<void> computation({&context});
+
+            Qwen3VLVisionConfig config = parse_vision_config(args_);
+
+            auto x = args_.get_one<Computation<Tensor>>("--x", {computation});
+            auto cu_seqlens = args_.get_many<int32_t>("--cu_seqlen");
+            auto rotary_cos = args_.get_one<Computation<Tensor>>("--rotary_cos", {computation});
+            auto rotary_sin = args_.get_one<Computation<Tensor>>("--rotary_sin", {computation});
+
+            Qwen3VLVisionBlock model(config);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return model.forward(scope, *x, cu_seqlens, {*rotary_cos, *rotary_sin});
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "Qwen3VLVisionModel") {
+            Computation<void> computation({&context});
+
+            Qwen3VLVisionConfig config = parse_vision_config(args_);
+
+            auto pixel_values = args_.get_one<Computation<Tensor>>("--pixel_values", {computation});
+            auto grid_thw = parse_grid_thw(args_.get_many<int64_t>("--grid_thw"), "--grid_thw");
+
+            Qwen3VLVisionModel model(config);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> std::vector<Tensor> {
+                auto output = model.forward(scope, *pixel_values, grid_thw);
+
+                std::vector<Tensor> outputs;
+                outputs.push_back(output.hidden_states);
+                outputs.push_back(output.pooler_output);
+
+                for (auto& feature : output.deepstack_features)
+                    outputs.push_back(feature);
+
+                return outputs;
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "Qwen3VLGetRoPEIndex") {
+            Computation<void> computation({&context});
+
+            auto input_ids = args_.get_many<int32_t>("--input_id");
+            auto mm_token_type_ids = args_.get_many<int32_t>("--mm_token_type");
+            auto batch_size = args_.get_one<int64_t>("--batch_size");
+            auto seq_len = args_.get_one<int64_t>("--seq_len");
+            auto image_grid_thw = parse_grid_thw(args_.get_many<int64_t>("--image_grid"), "--image_grid");
+            auto video_grid_thw = parse_grid_thw(args_.get_many<int64_t>("--video_grid"), "--video_grid");
+            auto spatial_merge_size = args_.get_one<int64_t>("--spatial_merge_size");
+            auto attention_mask = args_.get_many<int32_t>("--attention_mask");
+
+            auto [position_ids, mrope_position_deltas] = Qwen3VLModel::get_rope_index(
+                input_ids,
+                mm_token_type_ids,
+                batch_size,
+                seq_len,
+                image_grid_thw,
+                video_grid_thw,
+                spatial_merge_size,
+                attention_mask
+            );
+
+            auto result = computation.scope([&](Scope scope) -> std::vector<Tensor> {
+                return {
+                    scope.context().create<int64_t>({3, batch_size, seq_len}, [position_ids](std::mt19937&) { return position_ids; }),
+                    scope.context().create<int64_t>({batch_size}, [mrope_position_deltas](std::mt19937&) { return mrope_position_deltas; }),
+                };
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "Qwen3VLModel") {
+            Computation<void> computation({&context});
+
+            Qwen3VLTextConfig text_config;
+            text_config.vocab_size = args_.get_one<int64_t>("--vocab_size");
+            text_config.hidden_size = args_.get_one<int64_t>("--hidden_size");
+            text_config.intermediate_size = args_.get_one<int64_t>("--intermediate_size");
+            text_config.num_hidden_layers = args_.get_one<int64_t>("--num_hidden_layers");
+            text_config.num_attention_heads = args_.get_one<int64_t>("--num_attention_heads");
+            text_config.num_key_value_heads = args_.get_one<int64_t>("--num_key_value_heads");
+            text_config.head_dim = args_.get_one<int64_t>("--head_dim");
+            text_config.rope_theta = args_.get_optional<float>("--rope_theta").value_or(5000000.0f);
+            text_config.rms_norm_eps = args_.get_optional<float>("--rms_norm_eps").value_or(1e-06f);
+            text_config.attention_bias = args_.get_optional<bool>("--attention_bias").value_or(false);
+
+            if (auto value = args_.get_optional<int64_t>("--pad_token_id"))
+                text_config.pad_token_id = *value;
+
+            if (auto section = args_.get_many<int64_t>("--mrope_section"); !section.empty())
+                text_config.mrope_section = std::move(section);
+
+            Qwen3VLVisionConfig vision_config = parse_vision_config(args_);
+
+            auto input_ids = args_.get_one<Computation<Tensor>>("--input_ids", {computation, Tensor::DType<int32_t>::value});
+            auto attention_mask = args_.get_one<Computation<Tensor>>("--attention_mask", {computation});
+            auto position_ids = args_.get_optional<Computation<Tensor>>("--position_ids", {computation, Tensor::DType<int32_t>::value});
+            auto pixel_values = args_.get_optional<Computation<Tensor>>("--pixel_values", {computation});
+            auto image_grid_thw = parse_grid_thw(args_.get_many<int64_t>("--image_grid"), "--image_grid");
+            auto image_positions = args_.get_many<int32_t>("--image_position");
+            auto pixel_values_videos = args_.get_optional<Computation<Tensor>>("--pixel_values_videos", {computation});
+            auto video_grid_thw = parse_grid_thw(args_.get_many<int64_t>("--video_grid"), "--video_grid");
+            auto video_positions = args_.get_many<int32_t>("--video_position");
+            auto extract_layer_hidden_states = args_.get_many<size_t>("--extract_layer_hidden_state");
+
+            Qwen3VLModel model(text_config, vision_config);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> std::vector<Tensor> {
+                std::map<size_t, Tensor> extract_hidden_states;
+
+                for (auto& idx : extract_layer_hidden_states)
+                    extract_hidden_states[idx] = Tensor();
+
+                auto output = model.forward(
+                    scope,
+                    *input_ids,
+                    *attention_mask,
+                    position_ids ? std::make_optional(**position_ids) : std::nullopt,
+                    pixel_values ? std::make_optional(**pixel_values) : std::nullopt,
+                    image_grid_thw,
+                    image_positions,
+                    pixel_values_videos ? std::make_optional(**pixel_values_videos) : std::nullopt,
+                    video_grid_thw,
+                    video_positions,
+                    extract_layer_hidden_states.empty() ? nullptr : &extract_hidden_states);
+
+                if (!extract_layer_hidden_states.empty()) {
+                    std::vector<Tensor> hidden_states;
+
+                    for (auto& [_, tensor] : extract_hidden_states)
+                        hidden_states.push_back(tensor);
+
+                    return hidden_states;
+                }
+
+                return {output};
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "Qwen3VLForConditionalGeneration") {
+            Computation<void> computation({&context});
+
+            Qwen3VLTextConfig text_config;
+            text_config.vocab_size = args_.get_one<int64_t>("--vocab_size");
+            text_config.hidden_size = args_.get_one<int64_t>("--hidden_size");
+            text_config.intermediate_size = args_.get_one<int64_t>("--intermediate_size");
+            text_config.num_hidden_layers = args_.get_one<int64_t>("--num_hidden_layers");
+            text_config.num_attention_heads = args_.get_one<int64_t>("--num_attention_heads");
+            text_config.num_key_value_heads = args_.get_one<int64_t>("--num_key_value_heads");
+            text_config.head_dim = args_.get_one<int64_t>("--head_dim");
+            text_config.rope_theta = args_.get_optional<float>("--rope_theta").value_or(5000000.0f);
+            text_config.rms_norm_eps = args_.get_optional<float>("--rms_norm_eps").value_or(1e-06f);
+            text_config.attention_bias = args_.get_optional<bool>("--attention_bias").value_or(false);
+
+            if (auto value = args_.get_optional<int64_t>("--pad_token_id"))
+                text_config.pad_token_id = *value;
+
+            if (auto section = args_.get_many<int64_t>("--mrope_section"); !section.empty())
+                text_config.mrope_section = std::move(section);
+
+            Qwen3VLVisionConfig vision_config = parse_vision_config(args_);
+
+            auto input_ids = args_.get_one<Computation<Tensor>>("--input_ids", {computation, Tensor::DType<int32_t>::value});
+            auto attention_mask = args_.get_one<Computation<Tensor>>("--attention_mask", {computation});
+            auto position_ids = args_.get_optional<Computation<Tensor>>("--position_ids", {computation, Tensor::DType<int32_t>::value});
+            auto pixel_values = args_.get_optional<Computation<Tensor>>("--pixel_values", {computation});
+            auto image_grid_thw = parse_grid_thw(args_.get_many<int64_t>("--image_grid"), "--image_grid");
+            auto image_positions = args_.get_many<int32_t>("--image_position");
+
+            Qwen3VLForConditionalGeneration model(text_config, vision_config);
+
+            CreateParametersVisitor create_parameters(context, args_);
+            RethrowVisitor visitor(create_parameters);
+            model.accept(visitor);
+            visitor.rethrow();
+
+            auto result = computation.scope([&](Scope scope) -> std::vector<Tensor> {
+                auto output = model.model().forward(
+                    scope,
+                    *input_ids,
+                    *attention_mask,
+                    position_ids ? std::make_optional(**position_ids) : std::nullopt,
+                    pixel_values ? std::make_optional(**pixel_values) : std::nullopt,
+                    image_grid_thw,
+                    image_positions,
+                    std::nullopt,
+                    {},
+                    {},
+                    nullptr);
 
                 return {output};
             });

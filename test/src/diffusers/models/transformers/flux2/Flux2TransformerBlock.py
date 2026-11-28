@@ -7,7 +7,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 class TestFlux2TransformerBlock(TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmpdir = tempfile.TemporaryDirectory(delete=False)
+        cls.tmpdir = tempfile.TemporaryDirectory(delete=True)
 
     def test_default(self):
         model = Flux2TransformerBlock(

@@ -26,7 +26,7 @@ txt_ids = torch.tensor([
 class TestNNFlux2Transformer2DModel(TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmpdir = tempfile.TemporaryDirectory(delete=False)
+        cls.tmpdir = tempfile.TemporaryDirectory(delete=True)
 
     def test_minimal(self):
         model = Flux2Transformer2DModel(

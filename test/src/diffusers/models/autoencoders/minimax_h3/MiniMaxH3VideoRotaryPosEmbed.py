@@ -10,7 +10,7 @@ from diffusers.models.autoencoders.autoencoder_kl_minimax_h3 import MiniMaxH3Vid
 class TestMiniMaxH3VideoRotaryPosEmbed(TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmpdir = tempfile.TemporaryDirectory(delete=False)
+        cls.tmpdir = tempfile.TemporaryDirectory(delete=True)
 
     def tensor_arg(self, tensor):
         """

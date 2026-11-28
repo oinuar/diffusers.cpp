@@ -57,4 +57,11 @@ public:
                    std::optional<Tensor> visual_positions = std::nullopt,
                    const std::vector<Tensor>& deepstack_visual_embeds = {},
                    std::map<size_t, Tensor>* extract_layer_hidden_states = nullptr);
+
+    /**
+     * The input-embedding lookup (embed_tokens), exposed for
+     * the Qwen3VLModel's masked-scatter of the vision embeds
+     * (the reference's self.get_input_embeddings()(input_ids)).
+     */
+    Tensor embed_tokens(Scope scope, Tensor input_ids);
 };

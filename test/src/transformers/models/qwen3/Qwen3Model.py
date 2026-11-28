@@ -6,7 +6,7 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3Config, Qwen3Model
 class TestTransformersQwen3Model(TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmpdir = tempfile.TemporaryDirectory(delete=False)
+        cls.tmpdir = tempfile.TemporaryDirectory(delete=True)
 
     def test(self):
         config = Qwen3Config(

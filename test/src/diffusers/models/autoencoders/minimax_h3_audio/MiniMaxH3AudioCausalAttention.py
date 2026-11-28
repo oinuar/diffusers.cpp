@@ -7,7 +7,7 @@ from diffusers.models.autoencoders.autoencoder_kl_minimax_h3_audio import MiniMa
 class TestMiniMaxH3AudioCausalAttention(TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmpdir = tempfile.TemporaryDirectory(delete=False)
+        cls.tmpdir = tempfile.TemporaryDirectory(delete=True)
 
     def random(self, shape, seed=42):
         return torch.randn(shape, generator=torch.Generator().manual_seed(seed))

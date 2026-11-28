@@ -661,6 +661,13 @@ public:
                 break;
             }
 
+            case Tensor::DType<int64_t>::value:
+            {
+                auto data = ExecutionRuntime::Default.read<int64_t>(tensor);
+                print_tensor_like(data, tensor.shape());
+                break;
+            }
+
             case Tensor::DType<ggml_fp16_t>::value:
             {
                 auto data = ExecutionRuntime::Default.read<ggml_fp16_t>(tensor);

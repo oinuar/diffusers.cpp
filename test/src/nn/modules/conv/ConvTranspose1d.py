@@ -7,7 +7,7 @@ from torch.nn.modules.conv import ConvTranspose1d
 class TestNNConvTranspose1d(TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmpdir = tempfile.TemporaryDirectory(delete=False)
+        cls.tmpdir = tempfile.TemporaryDirectory(delete=True)
 
     def test_small_direct(self):
         model = ConvTranspose1d(

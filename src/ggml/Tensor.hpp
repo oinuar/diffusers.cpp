@@ -553,6 +553,32 @@ inline Tensor gelu_tanh(const Tensor& tensor) {
 
     return (tensor * 0.5f) * gate;
 }
+/** @brief The exact (erf) GeLU, `torch.nn.GELU()` / `F.gelu(x)`:
+ *  `0.5 * x * (1 + erf(x / sqrt(2)))`.
+ *
+ *  erf is the Abramowitz & Stegun 7.1.26 rational approximation
+ *  (max |error| 1.5e-7), composed from the abs / exp / div / mul /
+ *  add ops, so it works through the meta backend and in
+ *  Computation<Tensor> graphs; the result keeps the input's dtype.
+ *
+ *  The formula is the branch-free form of the odd-function
+ *  decomposition, which avoids sign(x) = x / |x| (0/0 at x = 0):
+ *  with P(u) = erfc(u) approximated at u = |x| / sqrt(2),
+ *  gelu(x) = 0.5 * (x + |x|) - 0.5 * |x| * P.
+ */
+inline Tensor gelu(const Tensor& tensor) {
+    // sqrt(2) in double, then to fp32.
+    const float inv_sqrt2 = 1.0f / (float)std::sqrt(2.0);
+
+    auto ax = abs(tensor);
+    auto u = ax * inv_sqrt2;
+    auto t = 1.0f / (1.0f + 0.3275911f * u);
+    auto poly = t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f))));
+    auto erfc = poly * exp(u * -u);
+
+    return (tensor + ax) * 0.5f - ax * erfc * 0.5f;
+}
+
 
 inline Tensor pow(const Tensor& base, const Tensor& exponent) {
     // exp(exponent * log(x))  — works for arbitrary real exponents

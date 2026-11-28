@@ -14,7 +14,7 @@ class TestTransformersQwen3VLTextModel(TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.tmpdir = tempfile.TemporaryDirectory(delete=False)
+        cls.tmpdir = tempfile.TemporaryDirectory(delete=True)
 
     @staticmethod
     def config():

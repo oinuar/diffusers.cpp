@@ -25,6 +25,12 @@ Qwen3VLTextModel::Qwen3VLTextModel(const Qwen3VLTextConfig& config) {
         config.head_dim, config.rope_theta, config.mrope_section);
 }
 
+Tensor Qwen3VLTextModel::embed_tokens(Scope scope, Tensor input_ids) {
+    auto embed_tokens = std::static_pointer_cast<Embedding>(modules["embed_tokens"]);
+
+    return embed_tokens->forward(scope, input_ids);
+}
+
 Tensor Qwen3VLTextModel::forward(
     Scope scope,
     std::optional<Tensor> input_ids,

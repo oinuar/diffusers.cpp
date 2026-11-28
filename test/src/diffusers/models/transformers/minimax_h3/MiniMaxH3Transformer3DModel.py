@@ -125,7 +125,7 @@ def released_shape_config():
 class MiniMaxH3Mixin:
     @classmethod
     def setUpClass(cls):
-        cls.tmpdir = tempfile.TemporaryDirectory(delete=False)
+        cls.tmpdir = tempfile.TemporaryDirectory(delete=True)
 
     def tensor_arg(self, tensor):
         """

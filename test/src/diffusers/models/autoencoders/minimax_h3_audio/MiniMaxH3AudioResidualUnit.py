@@ -19,7 +19,7 @@ def fold_weight_norm(model):
 class TestMiniMaxH3AudioResidualUnit(TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmpdir = tempfile.TemporaryDirectory(delete=False)
+        cls.tmpdir = tempfile.TemporaryDirectory(delete=True)
 
     def random(self, shape, seed=42):
         return torch.randn(shape, generator=torch.Generator().manual_seed(seed))
