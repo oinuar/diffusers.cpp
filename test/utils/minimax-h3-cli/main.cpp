@@ -16,6 +16,7 @@
 #include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioActivation1d.hpp"
 #include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioAMPBlock.hpp"
 #include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioAttnProjection.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLImageProcessor.hpp"
 #include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioBigVGANDecoder.hpp"
 #include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioCausalAttention.hpp"
 #include "diffusers/models/autoencoders/minimax_h3_audio/MiniMaxH3AudioEncoder.hpp"
@@ -87,6 +88,47 @@ std::vector<std::array<int64_t, 3>> parse_grid_thw(const std::vector<int64_t>& v
         grids[i] = {values[3 * i], values[3 * i + 1], values[3 * i + 2]};
 
     return grids;
+}
+
+Qwen3VLImageProcessor::Config parse_image_processor_config(const ArgumentParser& args) {
+    auto config = Qwen3VLImageProcessor::Config();
+
+    if (auto value = args.get_optional<int64_t>("--patch_size"))
+        config.patch_size = *value;
+
+    if (auto value = args.get_optional<int64_t>("--temporal_patch_size"))
+        config.temporal_patch_size = *value;
+
+    if (auto value = args.get_optional<int64_t>("--merge_size"))
+        config.merge_size = *value;
+
+    if (auto value = args.get_optional<int64_t>("--min_pixels"))
+        config.min_pixels = *value;
+
+    if (auto value = args.get_optional<int64_t>("--max_pixels"))
+        config.max_pixels = *value;
+
+    if (auto value = args.get_optional<int64_t>("--video_min_pixels"))
+        config.video_min_pixels = *value;
+
+    if (auto value = args.get_optional<int64_t>("--video_max_pixels"))
+        config.video_max_pixels = *value;
+
+    if (auto value = args.get_many<float>("--image_mean"); !value.empty()) {
+        if (value.size() != 3)
+            throw std::runtime_error("--image_mean expects 3 values");
+
+        config.image_mean = {value[0], value[1], value[2]};
+    }
+
+    if (auto value = args.get_many<float>("--image_std"); !value.empty()) {
+        if (value.size() != 3)
+            throw std::runtime_error("--image_std expects 3 values");
+
+        config.image_std = {value[0], value[1], value[2]};
+    }
+
+    return config;
 }
 
 Qwen3VLVisionConfig parse_vision_config(const ArgumentParser& args) {
@@ -2046,6 +2088,160 @@ public:
             });
 
             return result;
+        }
+
+        if (args_.get(0) == "Qwen3VLImageProcessorSmartResize") {
+            Computation<void> computation({&context});
+
+            auto heights = args_.get_many<int64_t>("--height");
+            auto widths = args_.get_many<int64_t>("--width");
+
+            if (heights.size() != widths.size() || heights.empty())
+                throw std::runtime_error("Expected paired --height / --width values");
+
+            const int64_t factor = args_.get_optional<int64_t>("--factor").value_or(32);
+            const int64_t min_pixels = args_.get_optional<int64_t>("--min_pixels").value_or(65536);
+            const int64_t max_pixels = args_.get_optional<int64_t>("--max_pixels").value_or(16777216);
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return scope.context().create<int64_t>({static_cast<int64_t>(heights.size()), 2}, [heights, widths, factor, min_pixels, max_pixels](std::mt19937&) {
+                    std::vector<int64_t> values;
+                    values.reserve(heights.size() * 2);
+
+                    for (size_t i = 0; i < heights.size(); ++i) {
+                        auto [h, w] = Qwen3VLImageProcessor::smart_resize(heights[i], widths[i], factor, min_pixels, max_pixels);
+                        values.push_back(h);
+                        values.push_back(w);
+                    }
+
+                    return values;
+                });
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "Qwen3VLImageProcessorSmartResizeVideo") {
+            Computation<void> computation({&context});
+
+            auto num_frames = args_.get_many<int64_t>("--num_frames");
+            auto heights = args_.get_many<int64_t>("--height");
+            auto widths = args_.get_many<int64_t>("--width");
+
+            if (num_frames.size() != heights.size() || heights.size() != widths.size() || num_frames.empty())
+                throw std::runtime_error("Expected paired --num_frames / --height / --width values");
+
+            const int64_t temporal_factor = args_.get_optional<int64_t>("--temporal_factor").value_or(2);
+            const int64_t factor = args_.get_optional<int64_t>("--factor").value_or(32);
+            const int64_t min_pixels = args_.get_optional<int64_t>("--min_pixels").value_or(128 * 32 * 32);
+            const int64_t max_pixels = args_.get_optional<int64_t>("--max_pixels").value_or(32 * 32 * 768);
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return scope.context().create<int64_t>({static_cast<int64_t>(num_frames.size()), 2}, [num_frames, heights, widths, temporal_factor, factor, min_pixels, max_pixels](std::mt19937&) {
+                    std::vector<int64_t> values;
+                    values.reserve(num_frames.size() * 2);
+
+                    for (size_t i = 0; i < num_frames.size(); ++i) {
+                        auto [h, w] = Qwen3VLImageProcessor::smart_resize_video(
+                            num_frames[i],
+                            heights[i],
+                            widths[i],
+                            temporal_factor,
+                            factor,
+                            min_pixels,
+                            max_pixels);
+
+                        values.push_back(h);
+                        values.push_back(w);
+                    }
+
+                    return values;
+                });
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "Qwen3VLImageProcessorPreprocess") {
+            Computation<void> computation({&context});
+
+            auto images = args_.get_many<Image>("--image");
+
+            if (images.empty())
+                throw std::runtime_error("Expected at least one --image");
+
+            auto config = parse_image_processor_config(args_);
+            auto input = Qwen3VLImageProcessor::preprocess_images(images, config);
+
+            const int64_t dim = 3 * config.temporal_patch_size * config.patch_size * config.patch_size;
+
+            auto result = computation.scope([&](Scope scope) -> std::vector<Tensor> {
+                return {
+                    scope.context().create<float>(
+                        {static_cast<int64_t>(input.pixel_values.size() / dim), dim},
+                        [pixel_values = input.pixel_values](std::mt19937&) { return pixel_values; }),
+                    scope.context().create<int64_t>({static_cast<int64_t>(input.grid_thw.size()), 3}, [grid = input.grid_thw](std::mt19937&) {
+                        std::vector<int64_t> values;
+                        values.reserve(grid.size() * 3);
+
+                        for (auto& g : grid) {
+                            values.push_back(g[0]);
+                            values.push_back(g[1]);
+                            values.push_back(g[2]);
+                        }
+
+                        return values;
+                    }),
+                };
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "Qwen3VLImageProcessorPreprocessVideo") {
+            Computation<void> computation({&context});
+
+            auto frames = args_.get_many<Image>("--frame");
+
+            if (frames.empty())
+                throw std::runtime_error("Expected at least one --frame");
+
+            auto config = parse_image_processor_config(args_);
+            auto input = Qwen3VLImageProcessor::preprocess_video(frames, config);
+
+            const int64_t dim = 3 * config.temporal_patch_size * config.patch_size * config.patch_size;
+
+            auto result = computation.scope([&](Scope scope) -> std::vector<Tensor> {
+                return {
+                    scope.context().create<float>(
+                        {static_cast<int64_t>(input.pixel_values.size() / dim), dim},
+                        [pixel_values = input.pixel_values](std::mt19937&) { return pixel_values; }),
+                    scope.context().create<int64_t>({3}, [grid = input.grid_thw[0]](std::mt19937&) {
+                        return std::vector<int64_t>{grid[0], grid[1], grid[2]};
+                    }),
+                };
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "Qwen3VLImageProcessorMmTokenTypes") {
+            Computation<void> computation({&context});
+
+            auto token_ids = args_.get_many<int32_t>("--token_id");
+            const int32_t image_token_id = args_.get_one<int32_t>("--image_token_id");
+            const int32_t video_token_id = args_.get_one<int32_t>("--video_token_id");
+
+            if (token_ids.empty())
+                throw std::runtime_error("Expected at least one --token_id");
+
+            auto mm_token_type_ids = Qwen3VLImageProcessor::create_mm_token_type_ids(token_ids, image_token_id, video_token_id);
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return scope.context().create<int32_t>({static_cast<int64_t>(mm_token_type_ids.size())}, [mm_token_type_ids](std::mt19937&) { return mm_token_type_ids; });
+            });
+
+            return Computation<Tensor>::all(result);
         }
 
         throw std::runtime_error("Unknown command: " + args_.get(0));
