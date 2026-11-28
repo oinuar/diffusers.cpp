@@ -121,22 +121,37 @@ Tensor MiniMaxH3Scheduler::step(
     const auto compute_dtype =
         (dtype == GGML_TYPE_F16 || dtype == GGML_TYPE_BF16) ? GGML_TYPE_F32 : dtype;
 
-    // The x0 sigma is restored from the timestep the transformer was
-    // conditioned on, cast to the sample's dtype first (as in the
-    // reference's timestep.to(dtype=sample.dtype)), then 1 - t in the
-    // sample's dtype.
-    auto t = value_tensor(step.timestep, dtype);
+    return this->step(
+        scope,
+        model_output,
+        sample,
+        value_tensor(step.timestep, dtype),
+        value_tensor(step.sigma, compute_dtype),
+        value_tensor(step.sigma_next, compute_dtype)
+    );
+}
+
+Tensor MiniMaxH3Scheduler::step(
+    Scope scope,
+    Tensor model_output,
+    Tensor sample,
+    Tensor timestep,
+    Tensor sigma,
+    Tensor sigma_next
+) const {
+    const auto dtype = sample.dtype();
+    const auto compute_dtype =
+        (dtype == GGML_TYPE_F16 || dtype == GGML_TYPE_BF16) ? GGML_TYPE_F32 : dtype;
+
     auto one = value_tensor(1.0f, dtype);
 
     // x0 = sample + (1 - timestep) * model_output, in the sample's dtype.
-    auto denoised = sample + (one - t) * model_output;
+    auto denoised = sample + (one - timestep) * model_output;
 
-    // The ratio and the x_t / x0 blend are evaluated in the compute dtype
-    // (float32 for half-precision samples).
-    auto sigma = value_tensor(step.sigma, compute_dtype);
-    auto sigma_next = value_tensor(step.sigma_next, compute_dtype);
     auto one_c = value_tensor(1.0f, compute_dtype);
 
+    // The ratio and the x_t / x0 blend are evaluated in the compute
+    // dtype (float32 for half-precision samples).
     auto ratio = sigma_next / sigma;
 
     auto sample_c = Tensor(scope.runtime().cast(*sample, compute_dtype), sample.shape());

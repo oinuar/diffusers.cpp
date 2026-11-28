@@ -1,3 +1,4 @@
+#include <cstring>
 #include "../TestCLI.hpp"
 #include "nn/RethrowVisitor.hpp"
 
@@ -58,7 +59,8 @@
 #include "nn/attention/ScaledDotProductAttention.hpp"
 #include "nn/attention/FlashAttentionOp.hpp"
 #include "nn/ParameterDtypes.hpp"
-
+#include "diffusers/pipelines/minimax_h3/MiniMaxH3Pipeline.hpp"
+#include "transformers/models/qwen2/Qwen2TokenizerFast.hpp"
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
@@ -153,6 +155,24 @@ Qwen3VLVisionConfig parse_vision_config(const ArgumentParser& args) {
 
     return config;
 }
+// The MiniMaxH3Pipeline command shares one argument namespace between
+// all the component config parsers, so each parser reads its own
+// namespaced option first and falls back to the shared name the
+// per-component commands pass.
+template <typename T>
+std::optional<T> config_value(const ArgumentParser& args, const char* prefix, const char* name) {
+    if (auto value = args.get_optional<T>(std::string("--") + prefix + name))
+        return value;
+    return args.get_optional<T>(std::string("--") + name);
+}
+
+template <typename T>
+std::vector<T> config_values(const ArgumentParser& args, const char* prefix, const char* name) {
+    if (auto value = args.get_many<T>(std::string("--") + prefix + name); !value.empty())
+        return value;
+    return args.get_many<T>(std::string("--") + name);
+}
+
 
 // The VAE-level 1x1x1 quant_conv (a plain Conv3d, no causal wrapper)
 // applied to the encoder output, the untiled
@@ -171,13 +191,13 @@ public:
 AutoencoderKLMiniMaxH3::Config parse_vae_config(const ArgumentParser& args) {
     auto config = AutoencoderKLMiniMaxH3::Config();
 
-    if (auto value = args.get_optional<int64_t>("--in_channels"))
+    if (auto value = config_value<int64_t>(args, "vae_", "in_channels"))
         config.in_channels = *value;
 
-    if (auto value = args.get_optional<int64_t>("--out_channels"))
+    if (auto value = config_value<int64_t>(args, "vae_", "out_channels"))
         config.out_channels = *value;
 
-    if (auto value = args.get_optional<int64_t>("--latent_channels"))
+    if (auto value = config_value<int64_t>(args, "vae_", "latent_channels"))
         config.latent_channels = *value;
 
     if (auto value = args.get_many<int64_t>("--block_out_channels"); !value.empty())
@@ -228,6 +248,13 @@ AutoencoderKLMiniMaxH3::Config parse_vae_config(const ArgumentParser& args) {
     if (auto value = args.get_optional<int64_t>("--clip_length"))
         config.clip_length = *value;
 
+
+    if (auto value = args.get_many<float>("--latents_mean"); !value.empty())
+        config.latents_mean = std::move(value);
+
+    if (auto value = args.get_many<float>("--latents_std"); !value.empty())
+        config.latents_std = std::move(value);
+
     if (auto value = args.get_optional<int64_t>("--token_drop"))
         config.token_drop = *value;
 
@@ -258,39 +285,45 @@ AutoencoderKLMiniMaxH3::Config parse_vae_config(const ArgumentParser& args) {
 AutoencoderKLMiniMaxH3Audio::Config parse_audio_vae_config(const ArgumentParser& args) {
     auto config = AutoencoderKLMiniMaxH3Audio::Config();
 
-    if (auto value = args.get_optional<int64_t>("--encoder_dim"))
+    if (auto value = config_value<int64_t>(args, "audio_vae_", "encoder_dim"))
         config.encoder_dim = *value;
 
-    if (auto value = args.get_many<int64_t>("--encoder_rates"); !value.empty())
+    if (auto value = config_values<int64_t>(args, "audio_vae_", "encoder_rates"); !value.empty())
         config.encoder_rates = std::move(value);
 
-    if (auto value = args.get_optional<int64_t>("--latent_dim"))
+    if (auto value = config_value<int64_t>(args, "audio_vae_", "latent_dim"))
         config.latent_dim = *value;
 
-    if (auto value = args.get_optional<int64_t>("--latent_channels"))
+    if (auto value = config_value<int64_t>(args, "audio_vae_", "latent_channels"))
         config.latent_channels = *value;
 
-    if (auto value = args.get_optional<int64_t>("--num_attention_heads"))
+    if (auto value = config_value<int64_t>(args, "audio_vae_", "num_attention_heads"))
         config.num_attention_heads = *value;
 
-    if (auto value = args.get_optional<int64_t>("--decoder_dim"))
+    if (auto value = config_value<int64_t>(args, "audio_vae_", "decoder_dim"))
         config.decoder_dim = *value;
 
-    if (auto value = args.get_many<int64_t>("--decoder_rates"); !value.empty())
+    if (auto value = config_values<int64_t>(args, "audio_vae_", "decoder_rates"); !value.empty())
         config.decoder_rates = std::move(value);
 
-    if (auto value = args.get_many<int64_t>("--decoder_kernel_sizes"); !value.empty())
+    if (auto value = config_values<int64_t>(args, "audio_vae_", "decoder_kernel_sizes"); !value.empty())
         config.decoder_kernel_sizes = std::move(value);
 
-    if (auto value = args.get_many<int64_t>("--resblock_kernel_sizes"); !value.empty())
+    if (auto value = config_values<int64_t>(args, "audio_vae_", "resblock_kernel_sizes"); !value.empty())
         config.resblock_kernel_sizes = std::move(value);
 
-    if (auto value = args.get_optional<nlohmann::json>("--resblock_dilation_sizes")) {
+    if (auto value = config_value<nlohmann::json>(args, "audio_vae_", "resblock_dilation_sizes")) {
         config.resblock_dilation_sizes.clear();
 
         for (auto& group : *value)
             config.resblock_dilation_sizes.push_back(group.get<std::vector<int64_t>>());
     }
+
+    if (auto value = config_values<float>(args, "audio_vae_", "latents_mean"); !value.empty())
+        config.latents_mean = std::move(value);
+
+    if (auto value = config_values<float>(args, "audio_vae_", "latents_std"); !value.empty())
+        config.latents_std = std::move(value);
 
     return config;
 }
@@ -300,62 +333,62 @@ AutoencoderKLMiniMaxH3Audio::Config parse_audio_vae_config(const ArgumentParser&
 MiniMaxH3Transformer3DModel::Config parse_transformer_config(const ArgumentParser& args) {
     auto config = MiniMaxH3Transformer3DModel::Config();
 
-    if (auto value = args.get_optional<int64_t>("--num_attention_heads"))
+    if (auto value = config_value<int64_t>(args, "transformer_", "num_attention_heads"))
         config.num_attention_heads = *value;
 
-    if (auto value = args.get_optional<int64_t>("--attention_head_dim"))
+    if (auto value = config_value<int64_t>(args, "transformer_", "attention_head_dim"))
         config.attention_head_dim = *value;
 
-    if (auto value = args.get_optional<int64_t>("--hidden_size"))
+    if (auto value = config_value<int64_t>(args, "transformer_", "hidden_size"))
         config.hidden_size = *value;
 
-    if (auto value = args.get_optional<int64_t>("--num_layers"))
+    if (auto value = config_value<int64_t>(args, "transformer_", "num_layers"))
         config.num_layers = *value;
 
-    if (auto value = args.get_optional<int64_t>("--num_refiner_layers"))
+    if (auto value = config_value<int64_t>(args, "transformer_", "num_refiner_layers"))
         config.num_refiner_layers = *value;
 
-    if (auto value = args.get_optional<int64_t>("--ffn_dim"))
+    if (auto value = config_value<int64_t>(args, "transformer_", "ffn_dim"))
         config.ffn_dim = *value;
 
-    if (auto value = args.get_optional<int64_t>("--in_channels"))
+    if (auto value = config_value<int64_t>(args, "transformer_", "in_channels"))
         config.in_channels = *value;
 
-    if (auto value = args.get_optional<int64_t>("--audio_in_channels"))
+    if (auto value = config_value<int64_t>(args, "transformer_", "audio_in_channels"))
         config.audio_in_channels = *value;
 
-    if (auto value = args.get_many<int64_t>("--patch_size"); !value.empty()) {
+    if (auto value = config_values<int64_t>(args, "transformer_", "patch_size"); !value.empty()) {
         if (value.size() != 3)
             throw std::runtime_error("Invalid --patch_size (expected 3 values)");
 
         config.patch_size = {value[0], value[1], value[2]};
     }
 
-    if (auto value = args.get_optional<int64_t>("--text_dim"))
+    if (auto value = config_value<int64_t>(args, "transformer_", "text_dim"))
         config.text_dim = *value;
 
-    if (auto value = args.get_optional<int64_t>("--freq_dim"))
+    if (auto value = config_value<int64_t>(args, "transformer_", "freq_dim"))
         config.freq_dim = *value;
 
-    if (auto value = args.get_optional<int64_t>("--time_embed_hidden_dim"))
+    if (auto value = config_value<int64_t>(args, "transformer_", "time_embed_hidden_dim"))
         config.time_embed_hidden_dim = *value;
 
-    if (auto value = args.get_optional<int64_t>("--time_embed_dim"))
+    if (auto value = config_value<int64_t>(args, "transformer_", "time_embed_dim"))
         config.time_embed_dim = *value;
 
-    if (auto value = args.get_optional<int64_t>("--rope_freq_dim"))
+    if (auto value = config_value<int64_t>(args, "transformer_", "rope_freq_dim"))
         config.rope_freq_dim = *value;
 
-    if (auto value = args.get_optional<float>("--rope_theta"))
+    if (auto value = config_value<float>(args, "transformer_", "rope_theta"))
         config.rope_theta = *value;
 
-    if (auto value = args.get_optional<float>("--norm_eps"))
+    if (auto value = config_value<float>(args, "transformer_", "norm_eps"))
         config.norm_eps = *value;
 
-    if (auto value = args.get_optional<float>("--qk_norm_eps"))
+    if (auto value = config_value<float>(args, "transformer_", "qk_norm_eps"))
         config.qk_norm_eps = *value;
 
-    if (auto value = args.get_optional<float>("--final_norm_eps"))
+    if (auto value = config_value<float>(args, "transformer_", "final_norm_eps"))
         config.final_norm_eps = *value;
 
     return config;
@@ -2242,6 +2275,294 @@ public:
             });
 
             return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3Pipeline") {
+            Computation<void> computation({&context});
+
+            // Component configs.
+            auto transformer_config = parse_transformer_config(args_);
+            auto dtypes = parse_param_dtypes(args_);
+            auto vae_config = parse_vae_config(args_);
+            auto audio_vae_config = parse_audio_vae_config(args_);
+
+            Qwen3VLTextConfig text_config;
+            text_config.vocab_size = args_.get_one<int64_t>("--vocab_size");
+            text_config.hidden_size = args_.get_one<int64_t>("--hidden_size");
+            text_config.intermediate_size = args_.get_one<int64_t>("--intermediate_size");
+            text_config.num_hidden_layers = args_.get_one<int64_t>("--num_hidden_layers");
+            text_config.num_attention_heads = args_.get_one<int64_t>("--num_attention_heads");
+            text_config.num_key_value_heads = args_.get_one<int64_t>("--num_key_value_heads");
+            text_config.head_dim = args_.get_one<int64_t>("--head_dim");
+            text_config.rope_theta = args_.get_optional<float>("--rope_theta").value_or(5000000.0f);
+            text_config.rms_norm_eps = args_.get_optional<float>("--rms_norm_eps").value_or(1e-06f);
+            text_config.attention_bias = args_.get_optional<bool>("--attention_bias").value_or(false);
+            if (auto value = args_.get_optional<int64_t>("--pad_token_id"))
+                text_config.pad_token_id = *value;
+            if (auto section = args_.get_many<int64_t>("--mrope_section"); !section.empty())
+                text_config.mrope_section = std::move(section);
+            Qwen3VLVisionConfig vision_config = parse_vision_config(args_);
+
+            // Construct the components.
+            auto transformer = std::make_unique<MiniMaxH3Transformer3DModel>(transformer_config, dtypes);
+            auto vae = std::make_unique<AutoencoderKLMiniMaxH3>(vae_config);
+            auto audio_vae = std::make_unique<AutoencoderKLMiniMaxH3Audio>(audio_vae_config);
+            auto text_encoder = std::make_unique<Qwen3VLForConditionalGeneration>(text_config, vision_config);
+
+            // Load the weights.
+            {
+                CreateParametersVisitor create_parameters(context, args_, "transformer");
+                RethrowVisitor visitor(create_parameters);
+                transformer->accept(visitor);
+                visitor.rethrow();
+            }
+            {
+                CreateParametersVisitor create_parameters(context, args_, "vae");
+                RethrowVisitor visitor(create_parameters);
+                vae->accept(visitor);
+                visitor.rethrow();
+            }
+            {
+                CreateParametersVisitor create_parameters(context, args_, "audio_vae");
+                RethrowVisitor visitor(create_parameters);
+                audio_vae->accept(visitor);
+                visitor.rethrow();
+            }
+            {
+                CreateParametersVisitor create_parameters(context, args_, "text_encoder");
+                RethrowVisitor visitor(create_parameters);
+                text_encoder->accept(visitor);
+                visitor.rethrow();
+            }
+
+            // Load the tokenizer.
+            auto tokenizer = Qwen2TokenizerFast::from_pretrained(args_.get_one<std::string>("--tokenizer_dir"));
+
+            // The options.
+            MiniMaxH3Pipeline::GenerationOptions options;
+            options.prompt = args_.get_one<std::string>("--prompt");
+            options.height = args_.get_optional<int64_t>("--height").value_or(0);
+            options.width = args_.get_optional<int64_t>("--width").value_or(0);
+            options.num_frames = args_.get_one<int64_t>("--num_frames");
+            options.num_inference_steps = args_.get_one<int64_t>("--num_inference_steps");
+            options.latents = args_.get_optional<Computation<Tensor>>("--latents", {computation});
+            options.audio_latents = args_.get_optional<Computation<Tensor>>("--audio_latents", {computation});
+            options.flow_shift = args_.get_optional<float>("--flow_shift");
+            options.audio_flow_shift = args_.get_optional<float>("--audio_flow_shift");
+
+            // The construction parameters (the released defaults unless
+            // overridden).
+            auto canvas_short_edge = args_.get_optional<int64_t>("--canvas_short_edge").value_or(768);
+            auto canvas_max_pixels = args_.get_optional<int64_t>("--canvas_max_pixels").value_or(768 * 1344);
+            auto text_encoder_layer = args_.get_optional<int64_t>("--text_encoder_layer").value_or(50);
+            auto fps = args_.get_optional<float>("--fps").value_or(24.0f);
+            auto min_duration = args_.get_optional<float>("--min_duration").value_or(5.0f);
+            auto max_duration = args_.get_optional<float>("--max_duration").value_or(15.0f);
+
+            // Create the pipeline and run it.
+            MiniMaxH3Pipeline pipeline(
+                std::move(*transformer),
+                std::move(*vae),
+                std::move(*audio_vae),
+                std::move(*text_encoder),
+                std::move(tokenizer),
+                MiniMaxH3Scheduler(),
+                MiniMaxH3Scheduler(3.0f),
+                std::move(computation),
+                transformer_config.patch_size,
+                canvas_short_edge,
+                canvas_max_pixels,
+                text_encoder_layer,
+                fps,
+                min_duration,
+                max_duration
+            );
+
+            auto result = pipeline(std::move(options));
+
+            return result;
+        }
+
+        if (args_.get(0) == "MiniMaxH3Pipeline_resolve_request") {
+            Computation<void> computation({&context});
+
+            auto height = args_.get_optional<int64_t>("--height").value_or(0);
+            auto width = args_.get_optional<int64_t>("--width").value_or(0);
+            auto num_frames = args_.get_one<int64_t>("--num_frames");
+            auto fps = args_.get_optional<float>("--fps").value_or(24.0f);
+            auto min_duration = args_.get_optional<float>("--min_duration").value_or(5.0f);
+            auto max_duration = args_.get_optional<float>("--max_duration").value_or(15.0f);
+            auto canvas_multiple = args_.get_optional<int64_t>("--canvas_multiple").value_or(32);
+            auto canvas_short_edge = args_.get_optional<int64_t>("--canvas_short_edge").value_or(768);
+            auto canvas_max_pixels = args_.get_optional<int64_t>("--canvas_max_pixels").value_or(768 * 1344);
+            auto frames_per_chunk = args_.get_optional<int64_t>("--frames_per_chunk").value_or(17);
+            auto latents_per_chunk = args_.get_optional<int64_t>("--latents_per_chunk").value_or(5);
+            auto vae_spatial_compression_ratio = args_.get_optional<int64_t>("--vae_spatial_compression_ratio").value_or(8);
+            auto audio_latents_per_second = args_.get_optional<int64_t>("--audio_latents_per_second").value_or(40);
+
+            // Host side: the resolution runs before any graph is built,
+            // and a request outside the duration window throws, so the
+            // CLI exits with a failure (the test asserts it).
+            auto res = MiniMaxH3Pipeline::resolve_request(
+                height,
+                width,
+                num_frames,
+                canvas_multiple,
+                canvas_short_edge,
+                canvas_max_pixels,
+                frames_per_chunk,
+                latents_per_chunk,
+                vae_spatial_compression_ratio,
+                fps,
+                min_duration,
+                max_duration,
+                audio_latents_per_second
+            );
+
+            std::vector<int64_t> out = {
+                res.height,
+                res.width,
+                res.num_frames,
+                res.num_latent_frames,
+                res.latent_height,
+                res.latent_width,
+                res.num_audio_latents
+            };
+
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return scope.context().create<int64_t>({7}, [out](std::mt19937&) { return out; });
+            });
+
+            return Computation<Tensor>::all(result);
+        }
+
+        if (args_.get(0) == "MiniMaxH3Pipeline_build_layout") {
+            Computation<void> computation({&context});
+
+            auto num_text_tokens = args_.get_one<int64_t>("--num_text_tokens");
+            auto num_latent_frames = args_.get_one<int64_t>("--num_latent_frames");
+            auto latent_height = args_.get_one<int64_t>("--latent_height");
+            auto latent_width = args_.get_one<int64_t>("--latent_width");
+            auto num_audio_latents = args_.get_one<int64_t>("--num_audio_latents");
+            auto patch_size = std::array<int64_t, 3>{
+                args_.get_one<int64_t>("--patch_t"),
+                args_.get_one<int64_t>("--patch_h"),
+                args_.get_one<int64_t>("--patch_w")
+            };
+            auto audio_channels = args_.get_optional<int64_t>("--audio_channels").value_or(2);
+
+            // Host side: the t2va packed layout (no keyframe anchors),
+            // the checkpoint's modality tags.
+            auto layout = MiniMaxH3Pipeline::build_layout(
+                num_text_tokens,
+                num_latent_frames,
+                latent_height,
+                latent_width,
+                num_audio_latents,
+                patch_size,
+                audio_channels,
+                MiniMaxH3Pipeline::audio_tag,
+                MiniMaxH3Pipeline::video_tag,
+                MiniMaxH3Pipeline::text_tag
+            );
+
+            // The float64 grid is carried as the bit patterns of its
+            // doubles (the tensor storage has no float64). The pattern
+            // is split into 24 / 24 / 16-bit chunks, each of which the
+            // harness' float32 output survives exactly; the test
+            // reassembles the patterns and compares the doubles
+            // bit-exact.
+            auto position_ids = computation.state({layout.sequence_length, 3, 3}, [layout](std::mt19937&) {
+                std::vector<int64_t> out(layout.position_ids.size() * 3);
+                size_t o = 0;
+                for (double d : layout.position_ids) {
+                    uint64_t bits;
+                    std::memcpy(&bits, &d, sizeof(double));
+                    out[o++] = (int64_t)(bits >> 40);
+                    out[o++] = (int64_t)((bits >> 16) & 0xFFFFFF);
+                    out[o++] = (int64_t)(bits & 0xFFFF);
+                }
+                return out;
+            });
+            auto token_tags = computation.state({layout.sequence_length}, [layout](std::mt19937&) {
+                return std::vector<int32_t>(layout.token_tags.begin(), layout.token_tags.end());
+            });
+            auto video_indices = computation.state({layout.num_video_rows}, [layout](std::mt19937&) {
+                return std::vector<int32_t>(layout.video_indices.begin(), layout.video_indices.end());
+            });
+            auto audio_indices = computation.state({layout.num_audio_rows}, [layout](std::mt19937&) {
+                return std::vector<int32_t>(layout.audio_indices.begin(), layout.audio_indices.end());
+            });
+            auto text_indices = computation.state({layout.num_text_tokens}, [layout](std::mt19937&) {
+                return std::vector<int32_t>(layout.text_indices.begin(), layout.text_indices.end());
+            });
+
+            return Computation<Tensor>::all(
+                position_ids,
+                token_tags,
+                video_indices,
+                audio_indices,
+                text_indices
+            );
+        }
+
+        if (args_.get(0) == "MiniMaxH3Pipeline_build_row_timesteps") {
+            Computation<void> computation({&context});
+
+            auto num_inference_steps = args_.get_one<int64_t>("--num_inference_steps");
+            auto video_shift = args_.get_optional<float>("--video_shift").value_or(12.0f);
+            auto audio_shift = args_.get_optional<float>("--audio_shift").value_or(3.0f);
+            auto num_text_tokens = args_.get_one<int64_t>("--num_text_tokens");
+            auto num_condition_video_rows = args_.get_optional<int64_t>("--num_condition_video_rows").value_or(0);
+            auto num_condition_audio_rows = args_.get_optional<int64_t>("--num_condition_audio_rows").value_or(0);
+            auto video_indices = args_.get_many<int32_t>("--video_index");
+            auto audio_indices = args_.get_many<int32_t>("--audio_index");
+
+            if (video_indices.empty() || audio_indices.empty())
+                throw std::runtime_error("Expected at least one --video_index and one --audio_index");
+
+            // The two schedules (the reference's set-timesteps step),
+            // and the per-step row assignment the pipeline folds over.
+            auto video_schedule = std::make_shared<Schedule>(MiniMaxH3Scheduler(video_shift).schedule(num_inference_steps));
+            auto audio_schedule = std::make_shared<Schedule>(MiniMaxH3Scheduler(audio_shift).schedule(num_inference_steps));
+
+            if ((int64_t)audio_schedule->size() != (int64_t)video_schedule->size())
+                throw std::runtime_error("The video and audio schedules must have the same number of steps");
+
+            auto result = computation.scope(
+                [video_schedule,
+                 audio_schedule,
+                 video_indices,
+                 audio_indices,
+                 num_condition_video_rows,
+                 num_condition_audio_rows,
+                 num_text_tokens](Scope scope) -> std::vector<Tensor> {
+                    std::vector<Tensor> tensors;
+
+                    for (size_t i = 0; i < video_schedule->size(); ++i) {
+                        auto row = MiniMaxH3Pipeline::build_row_timesteps(
+                            video_indices,
+                            audio_indices,
+                            num_condition_video_rows,
+                            num_condition_audio_rows,
+                            num_text_tokens,
+                            video_schedule->timesteps()[i],
+                            audio_schedule->timesteps()[i],
+                            std::max(video_schedule->timesteps()[i], 0.999f),
+                            1.0f
+                        );
+
+                        std::vector<float> unique(row.unique_timesteps.begin(), row.unique_timesteps.end());
+                        std::vector<int32_t> indices(row.timestep_indices.begin(), row.timestep_indices.end());
+
+                        tensors.push_back(scope.context().create<float>({static_cast<int64_t>(unique.size())}, [unique](std::mt19937&) { return unique; }));
+                        tensors.push_back(scope.context().create<int32_t>({static_cast<int64_t>(indices.size())}, [indices](std::mt19937&) { return indices; }));
+                    }
+
+                    return tensors;
+                });
+
+            return result;
         }
 
         throw std::runtime_error("Unknown command: " + args_.get(0));

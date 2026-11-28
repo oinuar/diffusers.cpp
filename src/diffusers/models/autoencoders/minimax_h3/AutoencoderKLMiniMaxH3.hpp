@@ -89,6 +89,10 @@ public:
     int64_t spatial_compression_ratio() const;
     int64_t temporal_compression_ratio() const;
 
+    const Config& config() const {
+        return config_;
+    }
+
     // Derived temporal-chunking geometry.
     int64_t frame_pre_padding() const;
     int64_t tokens_chunk_size() const;

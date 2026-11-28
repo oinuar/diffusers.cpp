@@ -73,6 +73,10 @@ public:
     const std::vector<float>& latents_mean() const;
     const std::vector<float>& latents_std() const;
 
+    const Config& config() const {
+        return config_;
+    }
+
 private:
     Config config_;
     int64_t hop_length_;

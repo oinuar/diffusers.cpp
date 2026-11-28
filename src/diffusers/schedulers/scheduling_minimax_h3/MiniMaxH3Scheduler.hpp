@@ -76,6 +76,26 @@ public:
     ) const;
 
     /**
+     * @brief The tensor form of step(): the step's scalars arrive as
+     * 0-dimensional tensors, so a repeat scope can rewrite them on
+     * every execution (a `const Step&` read in the body of a fold is
+     * evaluated once, at graph build time, and would be frozen at the
+     * first iteration's values).
+     *
+     * `timestep` must be in the sample's dtype; `sigma` / `sigma_next`
+     * in the compute dtype (float32 for half-precision samples), as in
+     * the Step overload.
+     */
+    Tensor step(
+        Scope scope,
+        Tensor model_output,
+        Tensor sample,
+        Tensor timestep,
+        Tensor sigma,
+        Tensor sigma_next
+    ) const;
+
+    /**
      * @brief Mirrors scale_noise(sample, timestep, noise) with a tensor
      * timestep: x_t = t * sample + (1 - t) * noise.
      *

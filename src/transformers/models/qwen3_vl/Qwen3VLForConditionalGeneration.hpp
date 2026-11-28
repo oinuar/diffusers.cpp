@@ -1,8 +1,8 @@
 #pragma once
 
 #include "nn/Module.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLTextConfig.hpp"
 
-struct Qwen3VLTextConfig;
 struct Qwen3VLVisionConfig;
 
 class Qwen3VLModel;
@@ -22,4 +22,11 @@ public:
     Qwen3VLForConditionalGeneration(const Qwen3VLTextConfig& text_config, const Qwen3VLVisionConfig& vision_config);
 
     Qwen3VLModel& model();
+
+    // The text tower's config (the pipelines read the layer count to
+    // bound the conditioning-layer index they select from).
+    const Qwen3VLTextConfig& text_config() const;
+
+private:
+    Qwen3VLTextConfig text_config_;
 };
