@@ -54,3 +54,7 @@ std::vector<int> PreTrainedTokenizer::encode(
 std::string PreTrainedTokenizer::decode(const std::vector<int>& ids) const {
     return tokenizer_->Decode(ids);
 }
+
+int PreTrainedTokenizer::convert_tokens_to_ids(const std::string& token) const {
+    return tokenizer_->TokenToId(token);
+}

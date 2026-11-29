@@ -2,7 +2,7 @@
   "add_bos_token": false,
   "add_prefix_space": false,
   "added_tokens_decoder": {
-    "151643": {
+    "96": {
       "content": "<|endoftext|>",
       "lstrip": false,
       "normalized": false,
@@ -10,7 +10,7 @@
       "single_word": false,
       "special": true
     },
-    "151644": {
+    "97": {
       "content": "<|im_start|>",
       "lstrip": false,
       "normalized": false,
@@ -18,7 +18,7 @@
       "single_word": false,
       "special": true
     },
-    "151645": {
+    "98": {
       "content": "<|im_end|>",
       "lstrip": false,
       "normalized": false,
@@ -26,7 +26,7 @@
       "single_word": false,
       "special": true
     },
-    "151667": {
+    "99": {
       "content": "<think>",
       "lstrip": false,
       "normalized": false,
@@ -34,13 +34,45 @@
       "single_word": false,
       "special": false
     },
-    "151668": {
+    "100": {
       "content": "</think>",
       "lstrip": false,
       "normalized": false,
       "rstrip": false,
       "single_word": false,
       "special": false
+    },
+    "101": {
+      "content": "<|vision_start|>",
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    "102": {
+      "content": "<|image_pad|>",
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    "103": {
+      "content": "<|vision_end|>",
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    "104": {
+      "content": "<|video_pad|>",
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
     }
   },
   "additional_special_tokens": [

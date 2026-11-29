@@ -2302,6 +2302,7 @@ public:
             if (auto section = args_.get_many<int64_t>("--mrope_section"); !section.empty())
                 text_config.mrope_section = std::move(section);
             Qwen3VLVisionConfig vision_config = parse_vision_config(args_);
+            auto image_processor_config = parse_image_processor_config(args_);
 
             // Construct the components.
             auto transformer = std::make_unique<MiniMaxH3Transformer3DModel>(transformer_config, dtypes);
@@ -2350,6 +2351,18 @@ public:
             options.flow_shift = args_.get_optional<float>("--flow_shift");
             options.audio_flow_shift = args_.get_optional<float>("--audio_flow_shift");
 
+            // The fl2va inputs (optional; the t2va request carries
+            // none). The keyframe images load from files on the host,
+            // the condition latents and their noise ride the graph.
+            if (auto image = args_.get_optional<Image>("--image"))
+                options.image = std::move(*image);
+            if (auto image = args_.get_optional<Image>("--last_image"))
+                options.last_image = std::move(*image);
+            options.condition_latents = args_.get_many<Computation<Tensor>>("--condition_latent", {computation});
+            options.condition_noise = args_.get_many<Computation<Tensor>>("--condition_noise", {computation});
+            options.output_prompt_embeds = args_.get_optional<bool>("--output_prompt_embeds").value_or(false);
+
+
             // The construction parameters (the released defaults unless
             // overridden).
             auto canvas_short_edge = args_.get_optional<int64_t>("--canvas_short_edge").value_or(768);
@@ -2375,7 +2388,8 @@ public:
                 text_encoder_layer,
                 fps,
                 min_duration,
-                max_duration
+                max_duration,
+                image_processor_config
             );
 
             auto result = pipeline(std::move(options));
@@ -2413,6 +2427,7 @@ public:
                 frames_per_chunk,
                 latents_per_chunk,
                 vae_spatial_compression_ratio,
+                {args_.get_optional<int64_t>("--aspect_w").value_or(16), args_.get_optional<int64_t>("--aspect_h").value_or(9)},
                 fps,
                 min_duration,
                 max_duration,
@@ -2451,8 +2466,16 @@ public:
             };
             auto audio_channels = args_.get_optional<int64_t>("--audio_channels").value_or(2);
 
-            // Host side: the t2va packed layout (no keyframe anchors),
-            // the checkpoint's modality tags.
+            // The fl2va presentation (empty for t2va): the keyframe
+            // anchors in packed order ("first" / "last") and the
+            // per-row text tags.
+            std::vector<bool> keyframe_anchors;
+            for (auto& anchor : args_.get_many<std::string>("--keyframe_anchor"))
+                keyframe_anchors.push_back(anchor == "last");
+            auto text_token_tags = args_.get_many<int32_t>("--text_token_tag");
+
+            // Host side: the t2va / fl2va packed layout, the
+            // checkpoint's modality tags.
             auto layout = MiniMaxH3Pipeline::build_layout(
                 num_text_tokens,
                 num_latent_frames,
@@ -2463,7 +2486,9 @@ public:
                 audio_channels,
                 MiniMaxH3Pipeline::audio_tag,
                 MiniMaxH3Pipeline::video_tag,
-                MiniMaxH3Pipeline::text_tag
+                MiniMaxH3Pipeline::text_tag,
+                keyframe_anchors,
+                text_token_tags
             );
 
             // The float64 grid is carried as the bit patterns of its
@@ -2496,14 +2521,51 @@ public:
             auto text_indices = computation.state({layout.num_text_tokens}, [layout](std::mt19937&) {
                 return std::vector<int32_t>(layout.text_indices.begin(), layout.text_indices.end());
             });
+            auto num_condition_video_rows = computation.state({1}, [layout](std::mt19937&) {
+                return std::vector<int32_t>{(int32_t)layout.num_condition_video_rows};
+            });
 
             return Computation<Tensor>::all(
                 position_ids,
                 token_tags,
                 video_indices,
                 audio_indices,
-                text_indices
+                text_indices,
+                num_condition_video_rows
             );
+        }
+
+        if (args_.get(0) == "MiniMaxH3Pipeline_preprocess_keyframes") {
+            Computation<void> computation({&context});
+
+            auto width = args_.get_one<int64_t>("--width");
+            auto height = args_.get_one<int64_t>("--height");
+            auto out_dir = args_.get_one<std::string>("--out_dir");
+
+            // The fl2va request's keyframes (packed order: the first,
+            // then the last; either or both may be absent, but at
+            // least one must be present).
+            std::optional<Image> image, last_image;
+            if (auto loaded = args_.get_optional<Image>("--image"))
+                image = std::move(*loaded);
+            if (auto loaded = args_.get_optional<Image>("--last_image"))
+                last_image = std::move(*loaded);
+
+            // Host side: preprocess_keyframes is pure image work, no
+            // graph needed. The preprocessed keyframes save to the
+            // output directory as lossless PNGs (the test compares
+            // them against the reference's bit for bit).
+            auto preprocessed = MiniMaxH3Pipeline::preprocess_keyframes(std::move(image), std::move(last_image), width, height);
+            std::filesystem::create_directories(out_dir);
+            for (size_t i = 0; i < preprocessed.size(); ++i)
+                preprocessed[i].save(std::filesystem::path(out_dir) / ("keyframe_" + std::to_string(i) + ".png"));
+
+            auto count = (int32_t)preprocessed.size();
+            auto result = computation.scope([&](Scope scope) -> Tensor {
+                return scope.context().create<int32_t>({1}, [count](std::mt19937&) { return std::vector<int32_t>{count}; });
+            });
+
+            return Computation<Tensor>::all(result);
         }
 
         if (args_.get(0) == "MiniMaxH3Pipeline_build_row_timesteps") {
@@ -2561,6 +2623,146 @@ public:
 
                     return tensors;
                 });
+
+            return result;
+        }
+
+        if (args_.get(0) == "MiniMaxH3Pipeline_condition_rows") {
+            Computation<void> computation({&context});
+
+            auto patch_t = args_.get_one<int64_t>("--patch_t");
+            auto patch_h = args_.get_one<int64_t>("--patch_h");
+            auto patch_w = args_.get_one<int64_t>("--patch_w");
+            if (patch_h != patch_w)
+                throw std::runtime_error("MiniMaxH3Pipeline_condition_rows: --patch_h must equal --patch_w");
+            auto ps = patch_h;
+
+            auto condition_latents = args_.get_many<Computation<Tensor>>("--condition_latent", {computation});
+            auto condition_noise = args_.get_many<Computation<Tensor>>("--condition_noise", {computation});
+            if (condition_latents.empty() || condition_latents.size() != condition_noise.size())
+                throw std::runtime_error("MiniMaxH3Pipeline_condition_rows: expected one --condition_noise per --condition_latent");
+
+            auto latents_mean = args_.get_many<float>("--latents_mean");
+            auto latents_std = args_.get_many<float>("--latents_std");
+
+            // The reference's fl2va condition-rows recipe, minus the
+            // VAE encoding (the caller passes the sampled posterior):
+            // the float16 round trip of the sampled latent, the (x -
+            // mean) / std normalization, the 0.999-level noise mix,
+            // and the patchify - the pipeline's fl2va condition
+            // block, exactly.
+            auto result = computation.scope([patch_t, ps, condition_latents, condition_noise, latents_mean, latents_std](Scope scope) -> std::vector<Tensor> {
+                auto first = *condition_latents[0];
+                auto C = first.shape()[0];
+
+                auto vae_mean = scope.context().create<float>({C, 1, 1, 1}, [mean = latents_mean, C](std::mt19937&) {
+                    std::vector<float> out((size_t)C);
+                    for (int64_t c = 0; c < C; ++c)
+                        out[(size_t)c] = c < (int64_t)mean.size() ? mean[(size_t)c] : 0.0f;
+                    return out;
+                });
+                auto vae_std = scope.context().create<float>({C, 1, 1, 1}, [stds = latents_std, C](std::mt19937&) {
+                    std::vector<float> out((size_t)C);
+                    for (int64_t c = 0; c < C; ++c)
+                        out[(size_t)c] = c < (int64_t)stds.size() ? stds[(size_t)c] : 1.0f;
+                    return out;
+                });
+
+                auto scheduler = MiniMaxH3Scheduler();
+                std::vector<Tensor> parts;
+                for (size_t k = 0; k < condition_latents.size(); ++k) {
+                    auto cond = *condition_latents[k];
+                    auto cond_round = Tensor(scope.runtime().cast(*cond, GGML_TYPE_F16), cond.shape());
+                    auto cond_fp = Tensor(scope.runtime().cast(*cond_round, cond.dtype()), cond.shape());
+                    auto cond_norm = (cond_fp - vae_mean) / vae_std;
+                    auto noised = scheduler.scale_noise(scope, cond_norm, MiniMaxH3Pipeline::keyframe_noise_aug, *condition_noise[k]);
+                    auto H_l = cond.shape()[2];
+                    auto W_l = cond.shape()[3];
+                    parts.push_back(MiniMaxH3Pipeline::patchify_video_rows(noised, C, 1 / patch_t, H_l / ps, W_l / ps, patch_t, ps));
+                }
+
+                return {Tensor::cat(parts, 0)};
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "MiniMaxH3Pipeline_fl2va_presentation") {
+            Computation<void> computation({&context});
+
+            auto width = args_.get_one<int64_t>("--width");
+            auto height = args_.get_one<int64_t>("--height");
+            auto prompt = args_.get_one<std::string>("--prompt");
+
+            std::optional<Image> image, last_image;
+            if (auto loaded = args_.get_optional<Image>("--image"))
+                image = std::move(*loaded);
+            if (auto loaded = args_.get_optional<Image>("--last_image"))
+                last_image = std::move(*loaded);
+
+            auto tokenizer = Qwen2TokenizerFast::from_pretrained(args_.get_one<std::string>("--tokenizer_dir"));
+            auto config = parse_image_processor_config(args_);
+
+            // Host side: the pipeline's fl2va presentation (its steps
+            // 3 and 5): the keyframes onto the canvas, the processor's
+            // vision input, the per-keyframe "<Picture i>: " label and
+            // vision block plus the prompt, and the Qwen-internal
+            // modality run ids.
+            auto keyframes = MiniMaxH3Pipeline::preprocess_keyframes(std::move(image), std::move(last_image), width, height);
+            auto vision = Qwen3VLImageProcessor::preprocess_images(keyframes, config);
+
+            std::vector<int32_t> token_ids;
+            std::vector<int32_t> text_token_tags;
+            const int vision_start_id = tokenizer.convert_tokens_to_ids("<|vision_start|>");
+            const int image_pad_id = tokenizer.convert_tokens_to_ids("<|image_pad|>");
+            const int vision_end_id = tokenizer.convert_tokens_to_ids("<|vision_end|>");
+
+            for (size_t index = 0; index < keyframes.size(); ++index) {
+                const int64_t num_image_tokens =
+                    (vision.grid_thw[index][0] * vision.grid_thw[index][1] * vision.grid_thw[index][2]) / (config.merge_size * config.merge_size);
+
+                auto label_ids = tokenizer.encode("<Picture " + std::to_string(index + 1) + ">: ");
+                token_ids.insert(token_ids.end(), label_ids.begin(), label_ids.end());
+                text_token_tags.insert(text_token_tags.end(), label_ids.size(), (int32_t)MiniMaxH3Pipeline::text_tag);
+
+                token_ids.push_back((int32_t)vision_start_id);
+                token_ids.insert(token_ids.end(), (size_t)num_image_tokens, (int32_t)image_pad_id);
+                token_ids.push_back((int32_t)vision_end_id);
+                text_token_tags.insert(text_token_tags.end(), 2 + (size_t)num_image_tokens, (int32_t)MiniMaxH3Pipeline::video_tag);
+            }
+
+            auto prompt_ids = tokenizer.encode(prompt);
+            token_ids.insert(token_ids.end(), prompt_ids.begin(), prompt_ids.end());
+            text_token_tags.insert(text_token_tags.end(), prompt_ids.size(), (int32_t)MiniMaxH3Pipeline::text_tag);
+
+            auto mm_token_type_ids = Qwen3VLImageProcessor::create_mm_token_type_ids(
+                token_ids,
+                (int32_t)image_pad_id,
+                std::numeric_limits<int32_t>::min()
+            );
+
+            const int64_t dim = 3 * config.temporal_patch_size * config.patch_size * config.patch_size;
+            auto pixel_values = vision.pixel_values;
+            auto grid_thw = vision.grid_thw;
+
+            auto result = computation.scope([dim, token_ids, text_token_tags, mm_token_type_ids, pixel_values, grid_thw](Scope scope) -> std::vector<Tensor> {
+                std::vector<Tensor> tensors;
+                tensors.push_back(scope.context().create<int32_t>({static_cast<int64_t>(token_ids.size())}, [token_ids](std::mt19937&) { return token_ids; }));
+                tensors.push_back(scope.context().create<int32_t>({static_cast<int64_t>(text_token_tags.size())}, [text_token_tags](std::mt19937&) { return text_token_tags; }));
+                tensors.push_back(scope.context().create<int32_t>({static_cast<int64_t>(mm_token_type_ids.size())}, [mm_token_type_ids](std::mt19937&) { return mm_token_type_ids; }));
+                tensors.push_back(scope.context().create<float>({static_cast<int64_t>(pixel_values.size()) / dim, dim}, [pixel_values](std::mt19937&) { return pixel_values; }));
+                tensors.push_back(scope.context().create<int64_t>({static_cast<int64_t>(grid_thw.size()), 3}, [grid_thw](std::mt19937&) {
+                    std::vector<int64_t> out;
+                    out.reserve(grid_thw.size() * 3);
+                    for (auto& grid : grid_thw) {
+                        out.push_back(grid[0]);
+                        out.push_back(grid[1]);
+                        out.push_back(grid[2]);
+                    }
+                    return out;
+                }));
+                return tensors;
+            });
 
             return result;
         }

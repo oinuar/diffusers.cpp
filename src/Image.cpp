@@ -210,6 +210,41 @@ Image Image::resize(size_t width, size_t height) const {
     );
 }
 
+Image Image::crop(size_t left, size_t top, size_t width, size_t height) const {
+    if (width == 0 || height == 0)
+        throw std::invalid_argument(
+            "Image::crop(): dimensions must be greater than zero");
+
+    if (left + width > width_ || top + height > height_)
+        throw std::invalid_argument(
+            "Image::crop(): the rectangle exceeds the image bounds");
+
+    std::vector<uint8_t> cropped(
+        width * height * channels_);
+
+    for (size_t y = 0; y < height; ++y) {
+        const uint8_t* src =
+            pixels_.data() +
+            ((top + y) * width_ + left) * channels_;
+
+        uint8_t* dst =
+            cropped.data() +
+            y * width * channels_;
+
+        std::copy(
+            src,
+            src + width * channels_,
+            dst);
+    }
+
+    return Image(
+        width,
+        height,
+        channels_,
+        std::move(cropped)
+    );
+}
+
 Image Image::resize_and_crop(size_t width, size_t height) const {
     if (width == 0 || height == 0)
         throw std::invalid_argument(

@@ -19,6 +19,9 @@ public:
 
     std::string decode(const std::vector<int>& ids) const;
 
+    // The id of a vocabulary token (the base vocabulary or an added
+    // token), or -1 when the tokenizer does not know it.
+    int convert_tokens_to_ids(const std::string& token) const;
     virtual int pad_token_id() const = 0;
 
 private:

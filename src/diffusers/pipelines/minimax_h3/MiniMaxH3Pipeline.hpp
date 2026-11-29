@@ -3,8 +3,10 @@
 #include "diffusers/models/transformers/minimax_h3/MiniMaxH3Transformer3DModel.hpp"
 #include "diffusers/models/autoencoders/minimax_h3/AutoencoderKLMiniMaxH3.hpp"
 #include "diffusers/models/autoencoders/minimax_h3_audio/AutoencoderKLMiniMaxH3Audio.hpp"
+#include "Image.hpp"
 #include "diffusers/schedulers/scheduling_minimax_h3/MiniMaxH3Scheduler.hpp"
 #include "transformers/models/qwen3_vl/Qwen3VLForConditionalGeneration.hpp"
+#include "transformers/models/qwen3_vl/Qwen3VLImageProcessor.hpp"
 #include "transformers/models/qwen2/Qwen2TokenizerFast.hpp"
 #include "ggml/Computation.hpp"
 #include "ggml/Context.hpp"
@@ -17,9 +19,14 @@
 #include <utility>
 #include <vector>
 
-// The MiniMax-H3 `t2va` pipeline (task 16): a single packed-sequence
-// diffusion model that generates a video and its stereo soundtrack
-// from a text prompt.
+// The MiniMax-H3 `t2va` / `fl2va` pipeline (tasks 16, 17): a single
+// packed-sequence diffusion model that generates a video and its
+// stereo soundtrack from a text prompt, optionally anchored on a
+// first and a last keyframe image (the `fl2va` workflow: the
+// keyframes ride the packed sequence as conditioning video rows, the
+// Qwen3-VL conditioner sees them as vision blocks in the
+// presentation, and the denoising loop steps only the generated
+// rows, re-imposing the anchors by construction).
 //
 // The C++ class flattens the Python modular block chain of
 // diffusers/modular_pipelines/minimax_h3 (the t2va variants of the
@@ -27,8 +34,11 @@
 // blocks, the denoise loop, and the decode blocks) into one graph:
 //
 //   1. resolve the request (canvas, frame count, latent geometry);
-//   2. tokenize the prompt and run the Qwen3-VL text tower, reading
-//      the hidden state the transformer conditions on;
+//   2. build the presentation (the prompt alone for `t2va`, the
+//      per-keyframe "<Picture i>: " labels and vision blocks plus the
+//      prompt for `fl2va`), run the Qwen3-VL conditioner over it
+//      (vision tokens included for `fl2va`), and read the hidden
+//      state the transformer conditions on;
 //   3. build the packed layout (the float64 (t, h, w) position grid,
 //      the per-row modality tags, and the three row-index tensors);
 //   4. patchify the video noise and lay out the audio noise into
@@ -61,13 +71,38 @@ public:
 
         int64_t num_inference_steps = 50;
 
+        // The `fl2va` keyframes (already placed on the request's
+        // canvas by the caller, the reference's
+        // preprocess_keyframe rule): the first keyframe (`image`) and
+        // optionally the last (`last_image`).
+        std::optional<Image> image;
+        std::optional<Image> last_image;
+
         // Explicit noise (the C++ runtime does not draw it for the
         // tests), passed as computation inputs and dereferenced inside
         // the graph. latents: (latent_channels, num_latent_frames,
         // latent_height, latent_width); audio_latents: (2,
-        // audio_latent_channels, num_audio_latents).
+        // audio_latent_channels, num_audio_latents). condition_latents
+        // and condition_noise: one entry per keyframe, in packed order
+        // (image, last_image); condition_latents i: (latent_channels,
+        // 1, latent_height, latent_width), the keyframe's posterior
+        // sample (the reference's posterior.sample(generator=Generator
+        // (42))), fp32, unnormalized - the pipeline applies the float16
+        // round trip and the (x - latents_mean) / latents_std
+        // normalization; condition_noise i: the same shape, the noise
+        // the conditioning is mixed with at the 0.999 level (the
+        // reference draws it off the request's generator).
         std::optional<Computation<Tensor>> latents;
         std::optional<Computation<Tensor>> audio_latents;
+        std::vector<Computation<Tensor>> condition_latents;
+        std::vector<Computation<Tensor>> condition_noise;
+
+        // When set, the returned tensors hold a third entry: the
+        // prompt embeddings the transformer conditions on (1,
+        // num_text_tokens, hidden_size) - the selected hidden state of
+        // the Qwen3-VL conditioner, the reference's
+        // `block_state.prompt_embeds`.
+        bool output_prompt_embeds = false;
 
         // Per-request sigma-shift overrides; fall back to the
         // schedulers' configured shifts (12.0 video / 3.0 audio).
@@ -86,10 +121,13 @@ public:
         int64_t num_audio_latents = 0;
     };
 
-    // The packed layout of one t2va request (host side). position_ids
-    // is the float64 (sequence_length, 3) (t, h, w) grid; the reference
-    // builds it in float64 and downcasts to the compute dtype before
-    // the transformer's rope, so the consumer sees the float32 cast.
+    // The packed layout of one t2va / fl2va request (host side).
+    // position_ids is the float64 (sequence_length, 3) (t, h, w)
+    // grid; the reference builds it in float64 and downcasts to the
+    // compute dtype before the transformer's rope, so the consumer
+    // sees the float32 cast. The fl2va condition rows sit right after
+    // the text, one block of rows per keyframe, anchored in time on
+    // the keyframe they represent; video_indices carries them first.
     struct Layout {
         std::vector<double> position_ids;
         std::vector<int32_t> token_tags;
@@ -98,7 +136,9 @@ public:
         std::vector<int32_t> text_indices;
 
         int64_t sequence_length = 0;
-        int64_t num_video_rows = 0;
+        int64_t num_video_rows = 0;       // condition rows + generated rows
+        int64_t num_condition_video_rows = 0;
+        int64_t num_condition_audio_rows = 0;
         int64_t num_audio_rows = 0;
         int64_t num_text_tokens = 0;
     };
@@ -112,9 +152,10 @@ public:
 
     // Mirrors the reference's canvas / frame / latent arithmetic
     // (resolve_canvas_size, align_num_frames, video_latent_num_frames,
-    // audio_latent_num_frames). height / width of 0 resolve the
-    // pipeline's own 16:9 canvas. The rounding matches Python's
-    // round() (half to even), which the reference relies on.
+    // audio_latent_num_frames). height / width of 0 resolve a canvas
+    // from `aspect` (the pipeline's own 16:9 for t2va; the first
+    // keyframe's (width, height) for fl2va). The rounding matches
+    // Python's round() (half to even), which the reference relies on.
     static RequestResolution resolve_request(
         int64_t height,
         int64_t width,
@@ -125,14 +166,19 @@ public:
         int64_t frames_per_chunk,
         int64_t latents_per_chunk,
         int64_t vae_spatial_compression_ratio,
+        std::pair<int64_t, int64_t> aspect = {16, 9},
         float fps = 24.0f,
         float min_duration = 5.0f,
         float max_duration = 15.0f,
         int64_t audio_latents_per_second = 40
     );
 
-    // Mirrors the reference's build_packed_sequence for the t2va task
-    // (no keyframe anchors).
+    // Mirrors the reference's build_packed_sequence: the t2va task
+    // (no keyframe anchors, every text row tagged `text_tag`) and the
+    // fl2va task (one condition block of rows per keyframe anchor,
+    // tagged `video_tag`, and per-row text tags for the label / vision
+    // / prompt rows). keyframe_anchors[i] is the anchor of the i-th
+    // keyframe in packed order: true is "last".
     static Layout build_layout(
         int64_t num_text_tokens,
         int64_t num_latent_frames,
@@ -143,7 +189,9 @@ public:
         int64_t audio_channels,
         int64_t audio_tag,
         int64_t video_tag,
-        int64_t text_tag
+        int64_t text_tag,
+        const std::vector<bool>& keyframe_anchors = {},
+        const std::vector<int32_t>& text_token_tags = {}
     );
 
     // Mirrors the reference's build_row_timesteps.
@@ -168,11 +216,33 @@ public:
     static Tensor patchify_video_rows(Tensor volume, int64_t C, int64_t T, int64_t H, int64_t W, int64_t pt, int64_t ps);
     static Tensor unpatchify_video_rows(Tensor rows, int64_t C, int64_t T, int64_t H, int64_t W, int64_t pt, int64_t ps);
 
+    // Places the fl2va keyframes onto the target canvas (the
+    // reference's preprocess_keyframe): a keyframe already at the
+    // canvas passes through untouched; the first keyframe (index 0)
+    // is stretched to the canvas; every other is center-cropped
+    // (cover crop) with the LANCZOS resample, scale = max(w / kw,
+    // h / kh), resized_size = (max(w, round(kw * scale)), max(h,
+    // round(kh * scale))), left = max(0, (resized_w - w) // 2), top
+    // = max(0, (resized_h - h) // 2). Returns them in packed order
+    // (image, last_image); throws when neither is given.
+    static std::vector<Image> preprocess_keyframes(
+        std::optional<Image> image,
+        std::optional<Image> last_image,
+        int64_t width,
+        int64_t height
+    );
+
     // The modality tags a row carries (the transformer's AdaLN table
     // keys off them): the checkpoint contract.
     static constexpr int64_t video_tag = 0;
     static constexpr int64_t text_tag = 1;
     static constexpr int64_t audio_tag = 2;
+
+    // The noise level the released model holds its keyframe anchors
+    // at: the conditioning is mixed at t = 0.999 and re-imposed there
+    // for every denoising step (the reference's
+    // `components.keyframe_noise_aug` pipeline property).
+    static constexpr float keyframe_noise_aug = 0.999f;
 
     // The video frame rate and the duration window the aligned frame
     // count has to stay in (the reference's `components.fps`,
@@ -194,12 +264,15 @@ public:
         int64_t text_encoder_layer,
         float fps,
         float min_duration,
-        float max_duration
+        float max_duration,
+        Qwen3VLImageProcessor::Config image_processor_config = Qwen3VLImageProcessor::Config()
     );
 
-    // Loads the t2va components from the repository subfolders
-    // (vae/, audio_vae/, transformer/, text_encoder/, tokenizer/), the
-    // released defaults for the canvas and the conditioning layer.
+    // Loads the t2va / fl2va components from the repository
+    // subfolders (vae/, audio_vae/, transformer/, text_encoder/,
+    // tokenizer/), the released defaults for the canvas and the
+    // conditioning layer; the Qwen3-VL image processor's config
+    // (path / "preprocessor_config.json", if present).
     static MiniMaxH3Pipeline from_pretrained(
         Context& vae_context,
         Context& audio_vae_context,
@@ -208,8 +281,10 @@ public:
         const std::filesystem::path& path
     );
 
-    // Builds the t2va graph: returns [video (3, T, H, W), audio (1,
-    // 2, num_samples)].
+    // Builds the t2va / fl2va graph: returns [video (3, T, H, W),
+    // audio (1, 2, num_samples)], the prompt embeddings (1,
+    // num_text_tokens, hidden_size) appended when
+    // options.output_prompt_embeds is set.
     Computation<std::vector<Tensor>> operator()(GenerationOptions&& options);
 
     // Derived geometry the request resolution needs.
@@ -230,6 +305,7 @@ private:
     MiniMaxH3Scheduler audio_scheduler_;
     Computation<void> computation_;
     std::array<int64_t, 3> patch_size_;
+    Qwen3VLImageProcessor::Config image_processor_config_;
     int64_t canvas_short_edge_;
     int64_t canvas_max_pixels_;
     int64_t text_encoder_layer_;

@@ -20,6 +20,10 @@ public:
 
     Image resize(size_t width, size_t height) const;
 
+    // The axis-aligned rectangle (left, top, left + width, top +
+    // height), PIL's Image.crop.
+    Image crop(size_t left, size_t top, size_t width, size_t height) const;
+
     Image resize_and_crop(size_t width, size_t height) const;
 
     size_t width() const {
