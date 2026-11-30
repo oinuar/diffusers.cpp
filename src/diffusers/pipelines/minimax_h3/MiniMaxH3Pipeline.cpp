@@ -143,6 +143,96 @@ double numpy_pairwise_sum(const double* a, int64_t n) {
     return numpy_pairwise_sum(a, n2) + numpy_pairwise_sum(a + n2, n - n2);
 }
 
+// The Qwen3-VL video pad token (the ref2va presentation's per-block
+// pad; the tokenizer's added token, like the image pad's).
+constexpr const char* kVideoPad = "<|video_pad|>";
+
+// resolve_canvas_size: a display aspect ratio onto a MiniMax-H3
+// canvas - the short edge starts at short_edge, the area is capped
+// at max_pixels, both axes round to the nearest canvas_multiple
+// (Python's round, half to even). Only the ratio of the two
+// arguments matters; the released checkpoint's trained window (1:4
+// to 4:1) bounds it.
+std::pair<int64_t, int64_t> resolve_canvas(
+    double aspect_width,
+    double aspect_height,
+    int64_t canvas_multiple,
+    int64_t canvas_short_edge,
+    int64_t canvas_max_pixels)
+{
+    if (aspect_width <= 0.0 || aspect_height <= 0.0)
+        throw std::invalid_argument("MiniMaxH3Pipeline: the aspect ratio must be positive");
+
+    double ratio = aspect_width / aspect_height;
+    if (!(0.25 <= ratio && ratio <= 4.0))
+        throw std::invalid_argument("MiniMaxH3Pipeline: the aspect ratio must be between 1:4 and 4:1");
+
+    double w, h;
+    if (ratio >= 1.0) {
+        w = (double)canvas_short_edge * ratio;
+        h = (double)canvas_short_edge;
+    } else {
+        w = (double)canvas_short_edge;
+        h = (double)canvas_short_edge / ratio;
+    }
+
+    double area = w * h;
+    if (area > (double)canvas_max_pixels) {
+        // The reference's `** 0.5`, which CPython evaluates with
+        // libm's pow; std::sqrt can differ in the last ulp from it.
+        double scale = std::pow((double)canvas_max_pixels / area, 0.5);
+        w *= scale;
+        h *= scale;
+    }
+
+    int64_t height = std::max<int64_t>(canvas_multiple, py_round(h / (double)canvas_multiple) * canvas_multiple);
+    int64_t width = std::max<int64_t>(canvas_multiple, py_round(w / (double)canvas_multiple) * canvas_multiple);
+    return {height, width};
+}
+
+// _frame_position_grid: the (h, w) rotary coordinates of one latent
+// frame, row-major - the height grid on the first axis, the width
+// grid on the second - and the width grid the frame was built from
+// (the audio rows pin to its two extremes).
+std::pair<std::vector<double>, std::vector<double>> frame_position_grid(
+    int64_t latent_height,
+    int64_t latent_width,
+    int64_t patch_h,
+    int64_t patch_w)
+{
+    double sqrt_area = std::sqrt((double)latent_height * (double)latent_width);
+    auto height_grid = spatial_position_grid(latent_height, patch_h, sqrt_area);
+    auto width_grid = spatial_position_grid(latent_width, patch_w, sqrt_area);
+
+    std::vector<double> grid(height_grid.size() * width_grid.size() * 2);
+    for (size_t h = 0; h < height_grid.size(); ++h)
+        for (size_t w = 0; w < width_grid.size(); ++w) {
+            grid[(h * width_grid.size() + w) * 2 + 0] = height_grid[h];
+            grid[(h * width_grid.size() + w) * 2 + 1] = width_grid[w];
+        }
+    return {std::move(grid), std::move(width_grid)};
+}
+
+// _fill_audio_positions: the channel-major audio rows' rotary
+// coordinates - one unit per latent on the rotary clock, zero on the
+// (unused) height axis, pinned to the width grid's two extremes per
+// channel.
+void fill_audio_positions(
+    std::vector<double>& position_ids,
+    int64_t start,
+    int64_t num_audio_latents,
+    double rotary_time,
+    const std::vector<double>& width_grid,
+    int64_t audio_channels)
+{
+    for (int64_t c = 0; c < audio_channels; ++c)
+        for (int64_t a = 0; a < num_audio_latents; ++a) {
+            int64_t row = start + c * num_audio_latents + a;
+            position_ids[(size_t)row * 3 + 0] = rotary_time + (double)a;
+            position_ids[(size_t)row * 3 + 2] = (c == 0) ? width_grid[0] : width_grid.back();
+        }
+}
+
 }
 
 MiniMaxH3Pipeline::RequestResolution MiniMaxH3Pipeline::resolve_request(
@@ -171,30 +261,14 @@ MiniMaxH3Pipeline::RequestResolution MiniMaxH3Pipeline::resolve_request(
         // The aspect ratio to generate on: the pipeline's own 16:9 for
         // the t2va path, the first keyframe's (width, height) for fl2va
         // (the reference's resolve_canvas_size(*keyframes[0].size, ...)).
-        if (aspect.first <= 0 || aspect.second <= 0)
-            throw std::invalid_argument("MiniMaxH3Pipeline: the aspect ratio must be positive");
-        double ratio = (double)aspect.first / (double)aspect.second;
-
-        double w, h;
-        if (ratio >= 1.0) {
-            w = (double)canvas_short_edge * ratio;
-            h = (double)canvas_short_edge;
-        } else {
-            w = (double)canvas_short_edge;
-            h = (double)canvas_short_edge / ratio;
-        }
-
-        double area = w * h;
-        if (area > (double)canvas_max_pixels) {
-            // The reference's `** 0.5`, which CPython evaluates with
-            // libm's pow; std::sqrt can differ in the last ulp from it.
-            double scale = std::pow((double)canvas_max_pixels / area, 0.5);
-            w *= scale;
-            h *= scale;
-        }
-
-        res.height = std::max<int64_t>(canvas_multiple, py_round(h / (double)canvas_multiple) * canvas_multiple);
-        res.width = std::max<int64_t>(canvas_multiple, py_round(w / (double)canvas_multiple) * canvas_multiple);
+        auto [h, w] = resolve_canvas(
+            (double)aspect.first,
+            (double)aspect.second,
+            canvas_multiple,
+            canvas_short_edge,
+            canvas_max_pixels);
+        res.height = h;
+        res.width = w;
     } else {
         if (height % canvas_multiple != 0 || width % canvas_multiple != 0)
             throw std::invalid_argument(
@@ -390,6 +464,489 @@ MiniMaxH3Pipeline::RowTimestep MiniMaxH3Pipeline::build_row_timesteps(
     return {std::move(unique), std::move(inverse)};
 }
 
+std::vector<int64_t> MiniMaxH3Pipeline::video_frame_repeats(int64_t num_frames, double fps, double target_fps) {
+    if (num_frames < 0)
+        throw std::invalid_argument("MiniMaxH3Pipeline: the frame count must be non-negative");
+    if (fps <= 0.0)
+        throw std::invalid_argument("MiniMaxH3Pipeline: the reference video must have a positive frame rate");
+
+    std::vector<int64_t> repeats((size_t)num_frames);
+    if (fps == target_fps) {
+        std::fill(repeats.begin(), repeats.end(), 1);
+        return repeats;
+    }
+
+    // The reference's slot table: floor(np.arange(N) * scale + 0.5),
+    // the appended boundary floor(N * scale + 0.5), the per-frame
+    // repeats the diff.
+    double scale = target_fps / fps;
+    std::vector<double> slots((size_t)num_frames + 1);
+    for (int64_t i = 0; i < num_frames; ++i)
+        slots[(size_t)i] = std::floor((double)i * scale + 0.5);
+    slots[(size_t)num_frames] = std::floor((double)num_frames * scale + 0.5);
+    for (int64_t i = 0; i < num_frames; ++i)
+        repeats[(size_t)i] = (int64_t)(slots[(size_t)i + 1] - slots[(size_t)i]);
+    return repeats;
+}
+
+std::vector<float> MiniMaxH3Pipeline::sinc_resample(const std::vector<float>& samples, int64_t orig_rate, int64_t new_rate) {
+    if (orig_rate == new_rate)
+        return samples; // the transform's own early return
+    if (orig_rate <= 0 || new_rate <= 0)
+        throw std::invalid_argument("MiniMaxH3Pipeline: the resample rates must be positive");
+
+    // The rate reduction: torch's `// gcd` pair.
+    const int64_t g = std::gcd(orig_rate, new_rate);
+    const int64_t orig = orig_rate / g;
+    const int64_t neu = new_rate / g;
+
+    // The sinc_interp_hann kernel (the reference's defaults:
+    // lowpass_filter_width 6, rolloff 0.99), built in float64 and
+    // cast to float32, one row per phase of the new rate.
+    const double base = (double)std::min(orig, neu) * 0.99;
+    const int64_t width = (int64_t)std::ceil(6.0 * (double)orig / base);
+    const int64_t kernel_size = 2 * width + orig;
+    std::vector<float> kernel((size_t)neu * (size_t)kernel_size);
+    for (int64_t k = 0; k < neu; ++k) {
+        // The row offset: torch's arange(0, -new_freq, -1) (int64)
+        // divided by new_freq in float32, promoted to float64.
+        const double row = (double)(static_cast<float>(-k) / static_cast<float>(neu));
+        for (int64_t j = 0; j < kernel_size; ++j) {
+            double t = row + (double)(-width + j) / (double)orig;
+            t *= base;
+            t = std::max(-6.0, std::min(6.0, t));
+            double window = std::cos(t * M_PI / 6.0 / 2.0);
+            window *= window;
+            t *= M_PI;
+            double sinc = (t == 0.0) ? 1.0 : std::sin(t) / t;
+            sinc *= window * (base / (double)orig);
+            kernel[(size_t)k * (size_t)kernel_size + (size_t)j] = (float)sinc;
+        }
+    }
+
+    // The application: zero-pad (width, width + orig), cross-correlate
+    // the phases with stride orig, interleave them, and truncate to
+    // ceil(new_rate * length / orig_rate). The conv1d is float32;
+    // torch's CPU accumulation order can differ from this naive loop
+    // in the last bits (task 18 compares numerically).
+    const int64_t L = (int64_t)samples.size();
+    std::vector<float> padded((size_t)L + 2 * (size_t)width + (size_t)orig, 0.0f);
+    std::copy(samples.begin(), samples.end(), padded.begin() + width);
+
+    const int64_t num_outputs = L / orig + 1;
+    std::vector<float> resampled((size_t)num_outputs * (size_t)neu);
+    for (int64_t k = 0; k < neu; ++k) {
+        const float* kern = kernel.data() + (size_t)k * (size_t)kernel_size;
+        for (int64_t n = 0; n < num_outputs; ++n) {
+            float acc = 0.0f;
+            const float* p = padded.data() + (size_t)n * (size_t)orig;
+            for (int64_t i = 0; i < kernel_size; ++i)
+                acc = std::fmaf(kern[(size_t)i], p[(size_t)i], acc);
+            resampled[(size_t)n * (size_t)neu + (size_t)k] = acc;
+        }
+    }
+
+    // The reference's `torch.ceil(torch.as_tensor(new_freq * length /
+    // orig_freq)).long()`, Python float arithmetic.
+    const int64_t target = (int64_t)std::ceil((double)(new_rate * L) / (double)orig_rate);
+    resampled.resize((size_t)target);
+    return resampled;
+}
+
+std::vector<float> MiniMaxH3Pipeline::normalize_audio_condition(
+    const std::vector<float>& waveform,
+    int64_t channels,
+    int64_t sample_rate,
+    int64_t target_sample_rate,
+    double max_duration)
+{
+    if (channels < 1 || channels > 2)
+        throw std::invalid_argument("MiniMaxH3Pipeline: a reference soundtrack must be a mono or stereo waveform");
+    if (sample_rate <= 0 || target_sample_rate <= 0)
+        throw std::invalid_argument("MiniMaxH3Pipeline: the reference soundtrack sample rates must be positive");
+    if (waveform.size() < (size_t)channels)
+        throw std::invalid_argument("MiniMaxH3Pipeline: a reference soundtrack must carry at least one sample per channel");
+
+    // Truncated at the original rate (the reference's int(max_duration
+    // * sample_rate) truncation, float64, toward zero).
+    int64_t num_samples = (int64_t)(waveform.size() / (size_t)channels);
+    num_samples = std::min(num_samples, (int64_t)(max_duration * (double)sample_rate));
+    if (num_samples <= 0)
+        throw std::invalid_argument("MiniMaxH3Pipeline: the reference soundtrack truncates to nothing");
+
+    // Upmixed mono to stereo by repeating the channel, channel-major;
+    // the truncation is per channel (the reference slices columns of
+    // the (channels, samples) layout, never a flat prefix of the
+    // channel-major buffer).
+    const int64_t per_channel = (int64_t)(waveform.size() / (size_t)channels);
+    std::vector<float> stereo((size_t)2 * (size_t)num_samples);
+    if (channels == 1) {
+        for (int64_t i = 0; i < num_samples; ++i) {
+            stereo[(size_t)i] = waveform[(size_t)i];
+            stereo[(size_t)num_samples + (size_t)i] = waveform[(size_t)i];
+        }
+    } else {
+        for (int64_t i = 0; i < num_samples; ++i) {
+            stereo[(size_t)i] = waveform[(size_t)i];
+            stereo[(size_t)num_samples + (size_t)i] = waveform[(size_t)per_channel + (size_t)i];
+        }
+    }
+
+    // Resampled onto the target rate, channel by channel (the
+    // reference's Resample is a view(-1, L) batch over the channels).
+    if (sample_rate == target_sample_rate)
+        return stereo;
+
+    auto channel0 = std::vector<float>(stereo.begin(), stereo.begin() + (size_t)num_samples);
+    auto channel1 = std::vector<float>(stereo.begin() + (size_t)num_samples, stereo.end());
+    auto resampled0 = sinc_resample(std::move(channel0), sample_rate, target_sample_rate);
+    auto resampled1 = sinc_resample(std::move(channel1), sample_rate, target_sample_rate);
+    std::vector<float> out;
+    out.reserve(resampled0.size() + resampled1.size());
+    out.insert(out.end(), resampled0.begin(), resampled0.end());
+    out.insert(out.end(), resampled1.begin(), resampled1.end());
+    return out;
+}
+
+Image MiniMaxH3Pipeline::normalize_image_reference(const Image& image, int64_t canvas_multiple, int64_t reference_image_short_edge) {
+    int64_t w = image.width();
+    int64_t h = image.height();
+    if (w <= 0 || h <= 0)
+        throw std::invalid_argument("MiniMaxH3Pipeline: a reference image must have a positive size");
+    if (w > 4 * h || h > 4 * w)
+        throw std::invalid_argument("MiniMaxH3Pipeline: a reference image must be within 1:4 and 4:1");
+
+    // The short-edge scale (upscale included, no area cap), the axes
+    // rounded to canvas_multiple with Python's round.
+    double scale = (double)reference_image_short_edge / (double)std::min(w, h);
+    int64_t target_w = std::max<int64_t>(canvas_multiple, py_round((double)w * scale / (double)canvas_multiple) * canvas_multiple);
+    int64_t target_h = std::max<int64_t>(canvas_multiple, py_round((double)h * scale / (double)canvas_multiple) * canvas_multiple);
+
+    if (w == target_w && h == target_h)
+        return image; // already at the target: the parity-exact route
+    return image.resize((size_t)target_w, (size_t)target_h);
+}
+
+std::vector<Image> MiniMaxH3Pipeline::normalize_video_condition(
+    const std::vector<Image>& frames,
+    double fps,
+    int64_t num_frames,
+    int64_t canvas_multiple,
+    int64_t canvas_short_edge,
+    int64_t canvas_max_pixels,
+    double target_fps)
+{
+    if (frames.empty())
+        throw std::invalid_argument("MiniMaxH3Pipeline: a reference video must have at least one frame");
+    if (fps <= 0.0)
+        throw std::invalid_argument("MiniMaxH3Pipeline: a reference video must have a positive frame rate");
+
+    // Resampled onto the target fps grid, whole frames dropped and
+    // duplicated (the reference's np.repeat over the slot diff).
+    std::vector<Image> resampled;
+    if (fps != target_fps) {
+        auto repeats = video_frame_repeats((int64_t)frames.size(), fps, target_fps);
+        size_t total = 0;
+        for (auto r : repeats)
+            total += (size_t)r;
+        resampled.reserve(total);
+        for (size_t i = 0; i < frames.size(); ++i)
+            for (int64_t r = 0; r < repeats[(size_t)i]; ++r)
+                resampled.push_back(frames[i]);
+    } else {
+        resampled = frames;
+    }
+
+    // Truncated to the generated frame count.
+    if ((int64_t)resampled.size() > num_frames)
+        resampled.erase(resampled.begin() + num_frames, resampled.end());
+
+    // Placed on the canvas of the reference's own aspect ratio (the
+    // request's canvas rule), the LANCZOS rescale second.
+    auto [h, w] = resolve_canvas(
+        (double)resampled[0].width(),
+        (double)resampled[0].height(),
+        canvas_multiple,
+        canvas_short_edge,
+        canvas_max_pixels);
+    if ((int64_t)resampled[0].height() == h && (int64_t)resampled[0].width() == w)
+        return resampled;
+    for (auto& frame : resampled)
+        frame = frame.resize((size_t)w, (size_t)h);
+    return resampled;
+}
+
+MiniMaxH3Pipeline::SampledVideoReference MiniMaxH3Pipeline::sample_video_condition_frames(
+    const std::vector<Image>& frames,
+    double fps,
+    double sample_fps,
+    int64_t temporal_patch)
+{
+    if (frames.empty())
+        throw std::invalid_argument("MiniMaxH3Pipeline: a reference video must have at least one frame");
+    if (fps <= 0.0 || sample_fps <= 0.0)
+        throw std::invalid_argument("MiniMaxH3Pipeline: the reference video sampling rates must be positive");
+
+    // The 2 fps grid: stride fps / sample_fps, the cursor rounded
+    // with Python's round (half to even), a new index only when the
+    // rounded cursor advances.
+    double stride = fps / sample_fps;
+    std::vector<int64_t> indices;
+    double cursor = 0.0;
+    while (py_round(cursor) < (int64_t)frames.size()) {
+        if (indices.empty() || py_round(cursor) > indices.back())
+            indices.push_back(py_round(cursor));
+        cursor += stride;
+    }
+    if ((int64_t)indices.size() < temporal_patch)
+        throw std::invalid_argument(
+            "MiniMaxH3Pipeline: a reference video must span at least one temporal patch at the sampling rate");
+
+    // The merged pairs' timestamps, the grid padded to a multiple of
+    // the temporal patch by repeating the last timestamp.
+    std::vector<double> timestamps(indices.size());
+    for (size_t i = 0; i < indices.size(); ++i)
+        timestamps[i] = (double)i / sample_fps;
+    for (size_t i = 0; i < (-timestamps.size()) % (size_t)temporal_patch; ++i)
+        timestamps.push_back(timestamps.back());
+
+    std::vector<double> block_timestamps;
+    for (size_t i = 0; i < timestamps.size(); i += (size_t)temporal_patch)
+        block_timestamps.push_back((timestamps[i] + timestamps[i + (size_t)temporal_patch - 1]) / 2.0);
+
+    std::vector<Image> sampled;
+    sampled.reserve(indices.size());
+    for (auto index : indices)
+        sampled.push_back(frames[(size_t)index]);
+
+    return {std::move(sampled), std::move(block_timestamps)};
+}
+
+std::pair<std::vector<int32_t>, std::vector<int32_t>> MiniMaxH3Pipeline::build_ref2va_presentation(
+    const Qwen2TokenizerFast& tokenizer,
+    const std::string& prompt,
+    const std::vector<Ref2VAReferenceGeometry>& references,
+    const std::vector<int64_t>& image_token_counts,
+    const std::vector<int64_t>& video_block_token_counts,
+    const std::vector<std::vector<double>>& video_block_timestamps,
+    int64_t text_tag,
+    int64_t video_tag)
+{
+    const int image_pad_id = tokenizer.convert_tokens_to_ids(kImagePad);
+    const int video_pad_id = tokenizer.convert_tokens_to_ids(kVideoPad);
+    const int vision_start_id = tokenizer.convert_tokens_to_ids(kVisionStart);
+    const int vision_end_id = tokenizer.convert_tokens_to_ids(kVisionEnd);
+
+    std::vector<int32_t> token_ids;
+    std::vector<int32_t> token_tags;
+
+    auto emit_text = [&](const std::string& text) {
+        auto ids = tokenizer.encode(text);
+        token_ids.insert(token_ids.end(), ids.begin(), ids.end());
+        token_tags.insert(token_tags.end(), ids.size(), (int32_t)text_tag);
+    };
+
+    auto emit_vision = [&](int pad_id, int64_t num_tokens) {
+        token_ids.push_back((int32_t)vision_start_id);
+        token_ids.insert(token_ids.end(), (size_t)num_tokens, (int32_t)pad_id);
+        token_ids.push_back((int32_t)vision_end_id);
+        token_tags.insert(token_tags.end(), 2 + (size_t)num_tokens, (int32_t)video_tag);
+    };
+
+    // Every reference prepends a label in packed order, numbered per
+    // modality. A soundtrack that is not a video's never reaches the
+    // conditioner - its label stands alone.
+    int image_count = 0;
+    int video_count = 0;
+    int audio_count = 0;
+    for (auto& reference : references) {
+        if (reference.has_audio)
+            emit_text("<Audio " + std::to_string(++audio_count) + ">: ");
+
+        if (reference.kind == 0) { // image
+            emit_text("<Picture " + std::to_string(++image_count) + ">: ");
+            emit_vision(image_pad_id, image_token_counts[(size_t)image_count - 1]);
+        } else if (reference.kind == 1) { // video
+            emit_text("<Video " + std::to_string(++video_count) + ">: ");
+            const auto& timestamps = video_block_timestamps[(size_t)video_count - 1];
+            for (double timestamp : timestamps) {
+                char label[32];
+                std::snprintf(label, sizeof(label), "<%.1f seconds>", timestamp);
+                emit_text(label);
+                emit_vision(video_pad_id, video_block_token_counts[(size_t)video_count - 1]);
+            }
+        }
+    }
+
+    emit_text(prompt);
+    return {std::move(token_ids), std::move(token_tags)};
+}
+
+MiniMaxH3Pipeline::Layout MiniMaxH3Pipeline::build_ref2va_layout(
+    int64_t num_text_tokens,
+    const std::vector<int32_t>& text_token_tags,
+    const std::vector<Ref2VAReferenceGeometry>& references,
+    int64_t num_latent_frames,
+    int64_t latent_height,
+    int64_t latent_width,
+    int64_t num_audio_latents,
+    const std::array<int64_t, 3>& patch_size,
+    int64_t audio_channels,
+    int64_t audio_tag,
+    int64_t video_tag)
+{
+    if ((int64_t)text_token_tags.size() != num_text_tokens)
+        throw std::invalid_argument("MiniMaxH3Pipeline: build_ref2va_layout's text token tags must cover the text rows");
+
+    int64_t patch_h = patch_size[1];
+    int64_t patch_w = patch_size[2];
+    int64_t num_target_video_rows = num_latent_frames * (latent_height / patch_h) * (latent_width / patch_w);
+    int64_t num_target_audio_rows = num_audio_latents * audio_channels;
+
+    int64_t num_reference_video_rows = 0;
+    int64_t num_reference_audio_rows = 0;
+    for (auto& reference : references) {
+        if (reference.kind == 0 || reference.kind == 1) {
+            if (reference.visual_geometry[1] % patch_h != 0 || reference.visual_geometry[2] % patch_w != 0)
+                throw std::invalid_argument("MiniMaxH3Pipeline: the reference visual geometry must be patch-divisible");
+            num_reference_video_rows += reference.visual_geometry[0]
+                * (reference.visual_geometry[1] / patch_h)
+                * (reference.visual_geometry[2] / patch_w);
+        }
+        if (reference.has_audio) {
+            if (reference.audio_rows <= 0 || reference.audio_rows % audio_channels != 0)
+                throw std::invalid_argument("MiniMaxH3Pipeline: the reference audio rows must be positive and channel-major");
+            num_reference_audio_rows += reference.audio_rows;
+        }
+    }
+
+    // [text | reference blocks | target audio | target video].
+    int64_t sequence_length =
+        num_text_tokens + num_reference_video_rows + num_reference_audio_rows + num_target_audio_rows + num_target_video_rows;
+
+    Layout layout;
+    layout.sequence_length = sequence_length;
+    layout.num_video_rows = num_reference_video_rows + num_target_video_rows;
+    layout.num_condition_video_rows = num_reference_video_rows;
+    layout.num_condition_audio_rows = num_reference_audio_rows;
+    layout.num_audio_rows = num_reference_audio_rows + num_target_audio_rows;
+    layout.num_text_tokens = num_text_tokens;
+    layout.position_ids.assign((size_t)sequence_length * 3, 0.0);
+    layout.token_tags.assign((size_t)sequence_length, (int32_t)video_tag);
+
+    for (int64_t i = 0; i < num_text_tokens; ++i) {
+        layout.position_ids[(size_t)i * 3 + 0] = (double)i;
+        layout.token_tags[(size_t)i] = text_token_tags[(size_t)i];
+    }
+
+    auto [target_frame_grid, target_width_grid] = frame_position_grid(latent_height, latent_width, patch_h, patch_w);
+
+    std::vector<int32_t> video_indices;
+    std::vector<int32_t> audio_indices;
+    video_indices.reserve((size_t)layout.num_video_rows);
+    audio_indices.reserve((size_t)layout.num_audio_rows);
+
+    int64_t cursor = num_text_tokens;
+    double rotary_time = (double)num_text_tokens;
+
+    for (auto& reference : references) {
+        const int64_t t_l = reference.visual_geometry[0];
+        const int64_t h_l = reference.visual_geometry[1];
+        const int64_t w_l = reference.visual_geometry[2];
+        const int64_t num_video_rows = (reference.kind == 0 || reference.kind == 1)
+            ? t_l * (h_l / patch_h) * (w_l / patch_w)
+            : 0;
+        const int64_t num_audio_rows = reference.has_audio ? reference.audio_rows : 0;
+        const int64_t reference_audio_latents = num_audio_rows / audio_channels;
+
+        if (reference.kind == 0) {
+            // An image reference: one frame of rows at the current
+            // rotary origin, on its own (h, w) grid.
+            for (int64_t i = 0; i < num_video_rows; ++i)
+                video_indices.push_back((int32_t)(cursor + i));
+            auto [frame_grid, width_grid] = frame_position_grid(h_l, w_l, patch_h, patch_w);
+            for (size_t r = 0; r < (size_t)num_video_rows; ++r) {
+                layout.position_ids[(size_t)(cursor + (int64_t)r) * 3 + 0] = rotary_time;
+                layout.position_ids[(size_t)(cursor + (int64_t)r) * 3 + 1] = frame_grid[r * 2 + 0];
+                layout.position_ids[(size_t)(cursor + (int64_t)r) * 3 + 2] = frame_grid[r * 2 + 1];
+            }
+            (void)width_grid;
+            rotary_time += 1.0;
+            cursor += num_video_rows;
+        } else if (reference.kind == 2) {
+            // A standalone audio reference: its channel-major rows on
+            // the target canvas's width grid, at the current clock.
+            for (int64_t i = 0; i < num_audio_rows; ++i)
+                audio_indices.push_back((int32_t)(cursor + i));
+            fill_audio_positions(layout.position_ids, cursor, reference_audio_latents, rotary_time, target_width_grid, audio_channels);
+            rotary_time += (double)reference_audio_latents;
+            cursor += num_audio_rows;
+        } else {
+            // A video reference: its soundtrack rows first (if it
+            // carries one), then its frame rows on the frame grid's
+            // (h, w).
+            const int64_t audio_start = cursor;
+            const int64_t video_start = cursor + num_audio_rows;
+            for (int64_t i = 0; i < num_audio_rows; ++i)
+                audio_indices.push_back((int32_t)(audio_start + i));
+            for (int64_t i = 0; i < num_video_rows; ++i)
+                video_indices.push_back((int32_t)(video_start + i));
+            auto [frame_grid, width_grid] = frame_position_grid(h_l, w_l, patch_h, patch_w);
+            fill_audio_positions(layout.position_ids, audio_start, reference_audio_latents, rotary_time, width_grid, audio_channels);
+            auto frame_time = temporal_position_grid(t_l, rotary_time);
+            for (int64_t t = 0; t < t_l; ++t)
+                for (size_t r = 0; r < frame_grid.size() / 2; ++r) {
+                    int64_t row = video_start + t * (frame_grid.size() / 2) + (int64_t)r;
+                    layout.position_ids[(size_t)row * 3 + 0] = frame_time[(size_t)t];
+                    layout.position_ids[(size_t)row * 3 + 1] = frame_grid[r * 2 + 0];
+                    layout.position_ids[(size_t)row * 3 + 2] = frame_grid[r * 2 + 1];
+                }
+            // The reference's clock advances by the longer of the
+            // soundtrack and the video's own span (the sequential
+            // float64 sum of the 5/3 * (1, 4, 4, 4, 4) pattern).
+            double video_span = 0.0;
+            for (int64_t i = 0; i < t_l; ++i)
+                video_span += kRopeFrameRescale * (double)kFramesPerLatent[i % 5];
+            rotary_time += std::max((double)reference_audio_latents, video_span);
+            cursor += num_audio_rows + num_video_rows;
+        }
+    }
+
+    // The target rows: the audio at the current clock (the reference's
+    // `audio_start = cursor`), the video on the frame grid's clock.
+    const int64_t audio_start = cursor;
+    const int64_t video_start = cursor + num_target_audio_rows;
+    fill_audio_positions(layout.position_ids, audio_start, num_audio_latents, rotary_time, target_width_grid, audio_channels);
+    auto frame_time = temporal_position_grid(num_latent_frames, rotary_time);
+    for (int64_t t = 0; t < num_latent_frames; ++t)
+        for (size_t r = 0; r < target_frame_grid.size() / 2; ++r) {
+            int64_t row = video_start + t * (target_frame_grid.size() / 2) + (int64_t)r;
+            layout.position_ids[(size_t)row * 3 + 0] = frame_time[(size_t)t];
+            layout.position_ids[(size_t)row * 3 + 1] = target_frame_grid[r * 2 + 0];
+            layout.position_ids[(size_t)row * 3 + 2] = target_frame_grid[r * 2 + 1];
+        }
+    for (int64_t i = 0; i < num_target_video_rows; ++i)
+        video_indices.push_back((int32_t)(video_start + i));
+    for (int64_t i = 0; i < num_target_audio_rows; ++i)
+        audio_indices.push_back((int32_t)(audio_start + i));
+
+    // The row tags: the text rows follow the presentation, the audio
+    // rows the audio tag, the video rows the video tag (the
+    // reference's token_tags assignment).
+    for (auto row : audio_indices)
+        layout.token_tags[(size_t)row] = (int32_t)audio_tag;
+    for (auto row : video_indices)
+        layout.token_tags[(size_t)row] = (int32_t)video_tag;
+
+    layout.video_indices = std::move(video_indices);
+    layout.audio_indices = std::move(audio_indices);
+    layout.text_indices.resize((size_t)num_text_tokens);
+    for (int64_t i = 0; i < num_text_tokens; ++i)
+        layout.text_indices[(size_t)i] = (int32_t)i;
+
+    return layout;
+}
+
 Tensor MiniMaxH3Pipeline::patchify_video_rows(Tensor volume, int64_t C, int64_t T, int64_t H, int64_t W, int64_t pt, int64_t ps) {
     // volume: (C, T * pt, H * ps, W * ps) -> rows: (T * H * W, C * pt * ps * ps).
     // The exact inverse of the VAE decoder's unpatchify (the 4-D trick),
@@ -417,6 +974,22 @@ Tensor MiniMaxH3Pipeline::unpatchify_video_rows(Tensor rows, int64_t C, int64_t 
     x = x.reshape({C, T * pt, H * ps, W * ps});
 
     return x;
+}
+
+Tensor MiniMaxH3Pipeline::reference_audio_rows(
+    Scope& scope,
+    AutoencoderKLMiniMaxH3Audio& audio_vae,
+    const Tensor& wave,
+    const Tensor& mean,
+    const Tensor& std
+) {
+    // (2, L) normalized soundtrack -> (2, A_c, N) posterior mode,
+    // (2, A_c, N) - mean / std -> (2, N, A_c) channel-major rows ->
+    // (1, 2 * N, A_c).
+    auto latents = audio_vae.encode(scope, wave).mode();
+    auto norm = (latents - mean) / std;
+    auto rows = norm.permute({0, 2, 1}).contiguous();
+    return rows.reshape({1, rows.shape()[0] * rows.shape()[1], rows.shape()[2]});
 }
 
 std::vector<Image> MiniMaxH3Pipeline::preprocess_keyframes(
@@ -493,6 +1066,51 @@ int64_t MiniMaxH3Pipeline::audio_latent_channels() const {
     return audio_vae_.config().latent_channels;
 }
 
+int64_t MiniMaxH3Pipeline::video_reference_latent_frames(
+    int64_t num_frames,
+    int64_t frames_per_chunk,
+    int64_t latents_per_chunk,
+    int64_t token_drop
+) {
+    if (num_frames <= 0)
+        throw std::invalid_argument("MiniMaxH3Pipeline: the frame count must be positive");
+
+    // The reference encoder step snaps the frame count *down* to the
+    // form frames_per_chunk * n + latents_per_chunk (17 * n + 5 for
+    // the released checkpoint), clamped to the frames the reference
+    // actually carries (the frames[:snapped] slice), and encodes the
+    // result.
+    int64_t snapped = std::max<int64_t>(1, (num_frames - latents_per_chunk) / frames_per_chunk) * frames_per_chunk + latents_per_chunk;
+    int64_t encoded = std::min(num_frames, snapped);
+
+    // The C++ VAE's encode output frame count for `encoded` pixel
+    // frames (N > 1): the tail padded to a multiple of the clip
+    // length, the clips' tokens_chunk_size tokens each, the chunked
+    // token drop. N == 1: the single frame's single latent frame.
+    if (encoded == 1)
+        return 1;
+
+    int64_t padded = encoded;
+    if (padded % frames_per_chunk != 0)
+        padded += frames_per_chunk - padded % frames_per_chunk;
+    return (padded / frames_per_chunk) * latents_per_chunk - token_drop;
+}
+
+int64_t MiniMaxH3Pipeline::video_reference_latent_frames(int64_t num_frames) const {
+    return video_reference_latent_frames(num_frames, frames_per_chunk(), latents_per_chunk(), vae_.config().token_drop);
+}
+
+int64_t MiniMaxH3Pipeline::audio_condition_rows(int64_t num_samples) const {
+    if (num_samples <= 0)
+        throw std::invalid_argument("MiniMaxH3Pipeline: the sample count must be positive");
+
+    // The audio VAE's encode row count for a (2, L) waveform: 2
+    // channel batches of ceil(L / hop) latents (the encode right-
+    // pads to the hop multiple).
+    int64_t hop = audio_vae_.hop_length();
+    return 2 * ((num_samples + hop - 1) / hop);
+}
+
 MiniMaxH3Pipeline::MiniMaxH3Pipeline(
     MiniMaxH3Transformer3DModel&& transformer,
     AutoencoderKLMiniMaxH3&& vae,
@@ -509,7 +1127,10 @@ MiniMaxH3Pipeline::MiniMaxH3Pipeline(
         float fps,
         float min_duration,
         float max_duration,
-        Qwen3VLImageProcessor::Config image_processor_config
+        Qwen3VLImageProcessor::Config image_processor_config,
+        std::optional<MiniMaxH3Transformer3DModel> transformer_ref,
+        int64_t reference_image_short_edge,
+        float video_sample_fps
 )
     : transformer_(std::move(transformer)),
       vae_(std::move(vae)),
@@ -521,6 +1142,9 @@ MiniMaxH3Pipeline::MiniMaxH3Pipeline(
       computation_(std::move(computation)),
       patch_size_(patch_size),
       image_processor_config_(image_processor_config),
+      transformer_ref_(std::move(transformer_ref)),
+      reference_image_short_edge_(reference_image_short_edge),
+      video_sample_fps_(video_sample_fps),
       canvas_short_edge_(canvas_short_edge),
       canvas_max_pixels_(canvas_max_pixels),
       text_encoder_layer_(text_encoder_layer),
@@ -543,7 +1167,8 @@ MiniMaxH3Pipeline MiniMaxH3Pipeline::from_pretrained(
     Context& audio_vae_context,
     Context& transformer_context,
     Context& text_encoder_context,
-    const std::filesystem::path& path
+    const std::filesystem::path& path,
+    std::optional<Context*> transformer_ref_context
 ) {
     // 1. Initialize the components from their config files. The VAEs
     //    have Config::from_file; the transformer and text encoder
@@ -552,33 +1177,35 @@ MiniMaxH3Pipeline MiniMaxH3Pipeline::from_pretrained(
     auto vae_config = AutoencoderKLMiniMaxH3::Config::from_file(path / "vae" / "config.json");
     auto audio_vae_config = AutoencoderKLMiniMaxH3Audio::Config::from_file(path / "audio_vae" / "config.json");
 
-    MiniMaxH3Transformer3DModel::Config transformer_config;
-    {
-        std::ifstream file(path / "transformer" / "config.json");
+    auto parse_transformer_config = [](const std::filesystem::path& dir) {
+        MiniMaxH3Transformer3DModel::Config config;
+        std::ifstream file(dir / "config.json");
         if (!file.is_open())
-            throw std::runtime_error("Failed to open configuration file: " + (path / "transformer" / "config.json").string());
+            throw std::runtime_error("Failed to open configuration file: " + (dir / "config.json").string());
         json j;
         file >> j;
 
-        read(j, "num_attention_heads", transformer_config.num_attention_heads);
-        read(j, "attention_head_dim", transformer_config.attention_head_dim);
-        read(j, "hidden_size", transformer_config.hidden_size);
-        read(j, "num_layers", transformer_config.num_layers);
-        read(j, "num_refiner_layers", transformer_config.num_refiner_layers);
-        read(j, "ffn_dim", transformer_config.ffn_dim);
-        read(j, "in_channels", transformer_config.in_channels);
-        read(j, "audio_in_channels", transformer_config.audio_in_channels);
-        read(j, "patch_size", transformer_config.patch_size);
-        read(j, "text_dim", transformer_config.text_dim);
-        read(j, "freq_dim", transformer_config.freq_dim);
-        read(j, "time_embed_hidden_dim", transformer_config.time_embed_hidden_dim);
-        read(j, "time_embed_dim", transformer_config.time_embed_dim);
-        read(j, "rope_freq_dim", transformer_config.rope_freq_dim);
-        read(j, "rope_theta", transformer_config.rope_theta);
-        read(j, "norm_eps", transformer_config.norm_eps);
-        read(j, "qk_norm_eps", transformer_config.qk_norm_eps);
-        read(j, "final_norm_eps", transformer_config.final_norm_eps);
-    }
+        read(j, "num_attention_heads", config.num_attention_heads);
+        read(j, "attention_head_dim", config.attention_head_dim);
+        read(j, "hidden_size", config.hidden_size);
+        read(j, "num_layers", config.num_layers);
+        read(j, "num_refiner_layers", config.num_refiner_layers);
+        read(j, "ffn_dim", config.ffn_dim);
+        read(j, "in_channels", config.in_channels);
+        read(j, "audio_in_channels", config.audio_in_channels);
+        read(j, "patch_size", config.patch_size);
+        read(j, "text_dim", config.text_dim);
+        read(j, "freq_dim", config.freq_dim);
+        read(j, "time_embed_hidden_dim", config.time_embed_hidden_dim);
+        read(j, "time_embed_dim", config.time_embed_dim);
+        read(j, "rope_freq_dim", config.rope_freq_dim);
+        read(j, "rope_theta", config.rope_theta);
+        read(j, "norm_eps", config.norm_eps);
+        read(j, "qk_norm_eps", config.qk_norm_eps);
+        read(j, "final_norm_eps", config.final_norm_eps);
+        return config;
+    };
+    auto transformer_config = parse_transformer_config(path / "transformer");
 
     Qwen3VLTextConfig text_config;
     Qwen3VLVisionConfig vision_config;
@@ -650,6 +1277,18 @@ MiniMaxH3Pipeline MiniMaxH3Pipeline::from_pretrained(
         visitor.rethrow();
         loader.validate();
     }
+    // The ref2va transformer_ref/ partition, when a context for it
+    // is given (the released checkpoint's separate 61.7 GB partition).
+    std::optional<MiniMaxH3Transformer3DModel> transformer_ref;
+    if (transformer_ref_context) {
+        transformer_ref = MiniMaxH3Transformer3DModel(parse_transformer_config(path / "transformer_ref"));
+        GGUFLoaderVisitor loader(**transformer_ref_context, path / "transformer_ref");
+        RethrowVisitor visitor(loader);
+        transformer_ref->accept(visitor);
+        visitor.rethrow();
+        loader.validate();
+    }
+
     {
         GGUFLoaderVisitor loader(text_encoder_context, path / "text_encoder");
         RethrowVisitor visitor(loader);
@@ -696,7 +1335,12 @@ MiniMaxH3Pipeline MiniMaxH3Pipeline::from_pretrained(
         std::move(tokenizer),
         MiniMaxH3Scheduler(scheduler_shift(path / "scheduler", 12.0f)),
         MiniMaxH3Scheduler(scheduler_shift(path / "audio_scheduler", 3.0f)),
-        Computation<void>({&vae_context, &audio_vae_context, &transformer_context, &text_encoder_context}),
+        Computation<void>([&] {
+            std::set<Context*> contexts = {&vae_context, &audio_vae_context, &transformer_context, &text_encoder_context};
+            if (transformer_ref_context)
+                contexts.insert(*transformer_ref_context);
+            return contexts;
+        }()),
         transformer_config.patch_size,
         768,
         768 * 1344,
@@ -704,7 +1348,8 @@ MiniMaxH3Pipeline MiniMaxH3Pipeline::from_pretrained(
         24.0f,
         5.0f,
         15.0f,
-        image_processor_config
+        image_processor_config,
+        std::move(transformer_ref)
     );
 }
 
@@ -718,9 +1363,15 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
         throw std::invalid_argument("MiniMaxH3Pipeline: the video patch must be square (patch_h == patch_w)");
     const int64_t ps = patch_h;
 
-    // The workflow: the t2va (no keyframes) or the fl2va (first / last
-    // keyframe) presentation.
+    // The workflow: the t2va (no keyframes), the fl2va (first / last
+    // keyframe) or the ref2va (references) presentation.
     const bool fl2va = (options.image || options.last_image);
+    const bool ref2va = !options.references.empty();
+    if (ref2va && fl2va)
+        throw std::invalid_argument(
+            "MiniMaxH3Pipeline: the ref2va references and the fl2va keyframes are mutually exclusive");
+    if (ref2va && !transformer_ref_)
+        throw std::invalid_argument("MiniMaxH3Pipeline: the ref2va request needs a transformer_ref");
 
     // The canvas aspect ratio: the first keyframe's (width, height) for
     // fl2va (the reference's resolve_canvas_size(*keyframes[0].size,
@@ -776,6 +1427,136 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
         vision = Qwen3VLImageProcessor::preprocess_images(keyframes, image_processor_config_);
     }
 
+    // The ref2va setup step (host side): validate the reference
+    // counts, normalize every reference onto the pipeline's own
+    // rates and resolutions, and gather what the graph needs - the
+    // per-reference geometry, the normalized soundtracks, the
+    // vision inputs and the presentation's token counts.
+    std::vector<Ref2VAReferenceGeometry> ref_geometries;
+    std::vector<std::array<int64_t, 3>> ref_visual_geometries; // per image / video reference, packed
+    std::vector<std::vector<float>> ref_audio_waveforms;       // (2, L) per audio-bearing reference, packed
+    std::vector<Image> ref_images;                             // per image reference, packed
+    std::vector<SampledVideoReference> ref_sampled_videos;     // per video reference, packed
+    std::vector<float> video_pixel_values;
+    std::vector<std::array<int64_t, 3>> video_grid_thw;
+    std::vector<int64_t> image_token_counts;
+    std::vector<int64_t> video_block_token_counts;
+    std::vector<std::vector<double>> video_block_timestamps;
+    if (ref2va) {
+        int num_images = 0;
+        int num_videos = 0;
+        int num_audios = 0;
+        for (auto& ref : options.references) {
+            if (std::holds_alternative<ImageReference>(ref))
+                ++num_images;
+            else if (std::holds_alternative<VideoReference>(ref))
+                ++num_videos;
+            else
+                ++num_audios;
+        }
+        // The reference's count limits (the setup step's defaults).
+        if (num_images > 9 || num_videos > 3 || num_audios > 3 || (int64_t)options.references.size() > 12)
+            throw std::invalid_argument(
+                "MiniMaxH3Pipeline: MiniMax-H3 accepts at most 9 image, 3 video and 3 audio references (12 in total)");
+        if (num_images + num_videos == 0)
+            throw std::invalid_argument(
+                "MiniMaxH3Pipeline: an audio reference has to be paired with at least one image or video reference");
+
+        const int64_t audio_target_rate = audio_vae_.config().sampling_rate;
+        // The truncation window: the generated clip's duration, on
+        // the aligned frame count (the reference's num_frames / fps).
+        const double ref_max_duration = (double)request.num_frames / (double)fps_;
+        const int64_t spatial_ratio = vae_spatial_compression_ratio();
+
+        for (auto& ref : options.references) {
+            Ref2VAReferenceGeometry geometry;
+            geometry.kind = 0;
+            geometry.has_audio = false;
+            geometry.visual_geometry = {0, 0, 0};
+            geometry.audio_rows = 0;
+
+            auto normalize_soundtrack = [&](const std::vector<float>& audio, int64_t channels, int64_t sample_rate) {
+                const int64_t rate = (sample_rate > 0) ? sample_rate : audio_target_rate;
+                auto waveform = normalize_audio_condition(audio, channels, rate, audio_target_rate, ref_max_duration);
+                geometry.has_audio = true;
+                geometry.audio_rows = audio_condition_rows((int64_t)waveform.size() / 2);
+                ref_audio_waveforms.push_back(std::move(waveform));
+            };
+
+            if (auto* image = std::get_if<ImageReference>(&ref)) {
+                auto normalized = normalize_image_reference(image->image, canvas_multiple(), reference_image_short_edge_);
+                ref_images.push_back(normalized);
+                geometry.visual_geometry = {
+                    1,
+                    (int64_t)normalized.height() / spatial_ratio,
+                    (int64_t)normalized.width() / spatial_ratio
+                };
+            } else if (auto* video = std::get_if<VideoReference>(&ref)) {
+                geometry.kind = 1;
+                if (video->frames.empty() || video->fps <= 0.0)
+                    throw std::invalid_argument(
+                        "MiniMaxH3Pipeline: a reference video must have frames at a positive frame rate");
+                auto frames = normalize_video_condition(
+                    video->frames,
+                    video->fps,
+                    request.num_frames,
+                    canvas_multiple(),
+                    canvas_short_edge_,
+                    canvas_max_pixels_,
+                    (double)fps_);
+                auto sampled = sample_video_condition_frames(
+                    frames,
+                    (double)fps_,
+                    (double)video_sample_fps_,
+                    image_processor_config_.temporal_patch_size);
+                ref_sampled_videos.push_back(std::move(sampled));
+                geometry.visual_geometry = {
+                    video_reference_latent_frames((int64_t)frames.size()),
+                    (int64_t)frames[0].height() / spatial_ratio,
+                    (int64_t)frames[0].width() / spatial_ratio
+                };
+                if (video->audio)
+                    normalize_soundtrack(*video->audio, video->audio_channels, video->sample_rate);
+            } else {
+                auto& audio = std::get<AudioReference>(ref);
+                geometry.kind = 2;
+                normalize_soundtrack(audio.audio, audio.audio_channels, audio.sample_rate);
+            }
+            ref_geometries.push_back(std::move(geometry));
+        }
+
+        // The per image / video reference geometry, packed order
+        // (what the reference's layout reads off the condition
+        // latents, and what the rows scope validates them against).
+        for (auto& g : ref_geometries)
+            if (g.kind == 0 || g.kind == 1)
+                ref_visual_geometries.push_back(g.visual_geometry);
+
+        // One condition latent (and noise) per image / video
+        // reference, packed order (the reference's encode_vae_condition
+        // outputs, the caller-passed posterior samples).
+        if (options.condition_latents.size() != ref_visual_geometries.size() || options.condition_noise.size() != ref_visual_geometries.size())
+            throw std::invalid_argument(
+                "MiniMaxH3Pipeline: the ref2va request needs one condition latent and one condition noise per image and video reference");
+
+        // The vision inputs: the image references in one batch, each
+        // video reference's 2 fps frames in their own video batch
+        // (each on its own canvas), concatenated in packed order
+        // (the reference's single processor call over the stacked
+        // videos).
+        vision = Qwen3VLImageProcessor::preprocess_images(ref_images, image_processor_config_);
+        const int64_t merge_size = image_processor_config_.merge_size;
+        for (auto& grid : vision->grid_thw)
+            image_token_counts.push_back((grid[0] * grid[1] * grid[2]) / (merge_size * merge_size));
+        for (auto& sampled : ref_sampled_videos) {
+            auto video = Qwen3VLImageProcessor::preprocess_video(sampled.frames, image_processor_config_);
+            video_pixel_values.insert(video_pixel_values.end(), video.pixel_values.begin(), video.pixel_values.end());
+            video_grid_thw.insert(video_grid_thw.end(), video.grid_thw.begin(), video.grid_thw.end());
+            video_block_token_counts.push_back((video.grid_thw[0][1] * video.grid_thw[0][2]) / (merge_size * merge_size));
+            video_block_timestamps.push_back(sampled.block_timestamps);
+        }
+    }
+
     std::vector<int> token_ids;
     std::vector<int32_t> text_token_tags;
     if (fl2va) {
@@ -802,6 +1583,21 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
         auto prompt_ids = tokenizer_.encode(options.prompt);
         token_ids.insert(token_ids.end(), prompt_ids.begin(), prompt_ids.end());
         text_token_tags.insert(text_token_tags.end(), prompt_ids.size(), (int32_t)text_tag);
+    } else if (ref2va) {
+        // ref2va: per reference (packed order) the label and vision
+        // blocks, then the prompt verbatim; the label and prompt rows
+        // are tagged text, the vision blocks video.
+        auto [present_ids, present_tags] = build_ref2va_presentation(
+            tokenizer_,
+            options.prompt,
+            ref_geometries,
+            image_token_counts,
+            video_block_token_counts,
+            video_block_timestamps,
+            text_tag,
+            video_tag);
+        token_ids.assign(present_ids.begin(), present_ids.end());
+        text_token_tags = std::move(present_tags);
     } else {
         token_ids = tokenizer_.encode(options.prompt);
     }
@@ -815,25 +1611,39 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
     const int64_t N_a = request.num_audio_latents;
     const int64_t A_c = audio_latent_channels();
 
-    auto layout = build_layout(
-        num_text_tokens,
-        T_l,
-        H_l,
-        W_l,
-        N_a,
-        patch_size,
-        2, // audio_channels (stereo)
-        audio_tag,
-        video_tag,
-        text_tag,
-        keyframe_anchors,
-        text_token_tags
-    );
+    auto layout = ref2va
+        ? build_ref2va_layout(
+            num_text_tokens,
+            text_token_tags,
+            ref_geometries,
+            T_l,
+            H_l,
+            W_l,
+            N_a,
+            patch_size,
+            2, // audio_channels (stereo)
+            audio_tag,
+            video_tag)
+        : build_layout(
+            num_text_tokens,
+            T_l,
+            H_l,
+            W_l,
+            N_a,
+            patch_size,
+            2, // audio_channels (stereo)
+            audio_tag,
+            video_tag,
+            text_tag,
+            keyframe_anchors,
+            text_token_tags
+        );
     const int64_t sequence_length = layout.sequence_length;
     const int64_t num_video_rows = layout.num_video_rows;
     const int64_t num_condition_video_rows = layout.num_condition_video_rows;
     const int64_t num_generated_video_rows = num_video_rows - num_condition_video_rows;
     const int64_t num_audio_rows = layout.num_audio_rows;
+    const int64_t num_condition_audio_rows = layout.num_condition_audio_rows;
     const int64_t patch_dim = C * patch_t * patch_h * patch_w;
 
     // 5. Build the per-step timestep plan and the two schedules (host
@@ -845,12 +1655,14 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
     //
     // The reference's build_row_timesteps collapses a step's distinct
     // timesteps (torch.unique): one when two of the row timesteps
-    // collide in float32, up to three in the fl2va request (the
-    // generated video, the keyframe anchors held at
-    // `keyframe_noise_aug`, and the audio). The folded graph carries
-    // a fixed-shape timestep tensor, so every step is padded to the
-    // three values; a collision duplicates the entry, and the
-    // transformer's identical embeddings make the pad unobservable.
+    // collide in float32, up to four in the ref2va request (the
+    // generated video, the reference audio held at the reference
+    // audio timestep, the keyframe / reference video anchors, and
+    // the audio), three in the fl2va request, two in the t2va.
+    // The folded graph carries a fixed-shape timestep tensor, so
+    // every step is padded to the four values; a collision
+    // duplicates the entry, and the transformer's identical
+    // embeddings make the pad unobservable.
     const int64_t n_steps = options.num_inference_steps;
     auto video_schedule = std::make_shared<Schedule>(scheduler_.schedule(n_steps));
     auto audio_schedule = std::make_shared<Schedule>(audio_scheduler_.schedule(n_steps));
@@ -859,7 +1671,7 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
     if ((int64_t)audio_schedule->size() != n_iter)
         throw std::invalid_argument("MiniMaxH3Pipeline: the video and audio schedules must have the same number of steps");
 
-    auto plan = std::make_shared<std::vector<std::pair<std::array<float, 3>, std::vector<int32_t>>>>(n_iter);
+    auto plan = std::make_shared<std::vector<std::pair<std::array<float, 4>, std::vector<int32_t>>>>(n_iter);
     for (int64_t i = 0; i < n_iter; ++i) {
         auto row = build_row_timesteps(
             layout.video_indices,
@@ -870,13 +1682,14 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
             video_schedule->timesteps()[i],
             audio_schedule->timesteps()[i],
             std::max(video_schedule->timesteps()[i], keyframe_noise_aug),
-            1.0f // condition_audio_timestep (unused: fl2va conditions on video alone)
+            1.0f // condition_audio_timestep (the ref2va reference audio rows; unused otherwise)
         );
 
         auto& [timestep, timestep_indices] = (*plan)[(size_t)i];
         timestep[0] = row.unique_timesteps[0];
         timestep[1] = row.unique_timesteps.size() > 1 ? row.unique_timesteps[1] : row.unique_timesteps[0];
         timestep[2] = row.unique_timesteps.size() > 2 ? row.unique_timesteps[2] : timestep[1];
+        timestep[3] = row.unique_timesteps.size() > 3 ? row.unique_timesteps[3] : timestep[2];
         timestep_indices.assign(row.timestep_indices.begin(), row.timestep_indices.end());
     }
 
@@ -891,6 +1704,7 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
     std::vector<float> pixel_values;
     std::vector<std::array<int64_t, 3>> grid_thw;
     std::vector<int32_t> image_positions;
+    std::vector<int32_t> video_positions;
     if (fl2va) {
         std::vector<int32_t> token_ids_i32(token_ids.begin(), token_ids.end());
         const int32_t image_pad_id = (int32_t)tokenizer_.convert_tokens_to_ids(kImagePad);
@@ -918,6 +1732,38 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
 
         pixel_values = vision->pixel_values;
         grid_thw = vision->grid_thw;
+    } else if (ref2va) {
+        // The ref2va text encoding inputs: the same, with the video
+        // run id the tokenizer's real video pad token (the reference
+        // presentation's per-block pad) and the per-video grid
+        // batch; the image positions are the image pad tokens
+        // alone (the video pads are the video positions).
+        std::vector<int32_t> token_ids_i32(token_ids.begin(), token_ids.end());
+        const int32_t image_pad_id = (int32_t)tokenizer_.convert_tokens_to_ids(kImagePad);
+        const int32_t video_pad_id = (int32_t)tokenizer_.convert_tokens_to_ids(kVideoPad);
+        auto mm_types = Qwen3VLImageProcessor::create_mm_token_type_ids(token_ids_i32, image_pad_id, video_pad_id);
+
+        auto [grid, deltas] = Qwen3VLModel::get_rope_index(
+            token_ids_i32,
+            mm_types,
+            1,
+            num_text_tokens,
+            vision->grid_thw,
+            video_grid_thw,
+            image_processor_config_.merge_size,
+            {} // attention mask (no padding)
+        );
+        text_position_ids = grid;
+
+        for (size_t i = 0; i < token_ids_i32.size(); ++i) {
+            if (token_ids_i32[i] == image_pad_id)
+                image_positions.push_back((int32_t)i);
+            else if (token_ids_i32[i] == video_pad_id)
+                video_positions.push_back((int32_t)i);
+        }
+
+        pixel_values = vision->pixel_values;
+        grid_thw = vision->grid_thw;
     }
 
     // 6. Text encoding (graph): the Qwen3-VL conditioner, reading the
@@ -925,7 +1771,7 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
     //    runs the text tower alone (the arange position grid); the
     //    fl2va presentation runs the vision path with the host-computed
     //    mrope grid.
-    auto prompt_embeds = computation_.scope([this, token_ids, num_text_tokens, fl2va, text_position_ids, pixel_values, grid_thw, image_positions](Scope scope) -> Tensor {
+    auto prompt_embeds = computation_.scope([this, token_ids, num_text_tokens, fl2va, ref2va, text_position_ids, pixel_values, grid_thw, video_pixel_values, video_grid_thw, video_positions, image_positions](Scope scope) -> Tensor {
         auto input_ids = scope.context().create<int32_t>({1, num_text_tokens}, [token_ids](std::mt19937&) {
             return std::vector<int32_t>(token_ids.begin(), token_ids.end());
         });
@@ -935,7 +1781,8 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
 
         std::optional<Tensor> position_ids = std::nullopt;
         std::optional<Tensor> pixel_values_tensor = std::nullopt;
-        if (fl2va) {
+        std::optional<Tensor> video_pixel_values_tensor = std::nullopt;
+        if (fl2va || ref2va) {
             position_ids = scope.context().create<int32_t>({3, 1, num_text_tokens}, [text_position_ids](std::mt19937&) {
                 std::vector<int32_t> out(text_position_ids.size());
                 for (size_t i = 0; i < text_position_ids.size(); ++i)
@@ -949,6 +1796,16 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
                 [pixel_values](std::mt19937&) {
                     return pixel_values;
                 });
+            if (ref2va) {
+                // The video pixel values: the per-video temporal
+                // batches concatenated, one row per temporal patch
+                // (each video's own grid, in packed order).
+                video_pixel_values_tensor = scope.context().create<float>(
+                    {(int64_t)video_pixel_values.size() / patch_channels, patch_channels},
+                    [video_pixel_values](std::mt19937&) {
+                        return video_pixel_values;
+                    });
+            }
         }
 
         std::map<size_t, Tensor> extract;
@@ -961,9 +1818,9 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
             pixel_values_tensor,
             grid_thw,
             image_positions,
-            std::nullopt, // pixel_values_videos
-            {},
-            {},
+            video_pixel_values_tensor,
+            video_grid_thw,
+            video_positions,
             &extract
         );
         return extract.at((size_t)this->text_encoder_layer_);
@@ -1029,22 +1886,39 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
         return std::vector<float>({0.229f, 0.224f, 0.225f});
     });
 
-    // 8. Prepare the initial rows (graph): the fl2va condition rows
-    //    (the keyframe anchors, mixed at the 0.999 noise level and
+    // 8. Prepare the initial rows (graph): the condition rows (the
+    //    fl2va keyframe anchors or the ref2va image / video
+    //    references, each mixed at the 0.999 noise level and
     //    re-imposed there for every step) and the generated video
-    //    noise, both patchified; the audio noise.
-    auto rows = computation_.scope([this, options, &vae_mean, &vae_std, C, T_l, H_l, W_l, N_a, A_c, num_condition_video_rows, num_generated_video_rows, num_video_rows, num_audio_rows, patch_t, ps, patch_dim](Scope scope) -> std::vector<Tensor> {
-        // Condition rows: one block per keyframe (packed order). The
-        // reference's encode_vae_condition recipe, minus the VAE
-        // encoding itself (the caller passes the sampled posterior):
-        // the float16 round trip of the sampled latent, the
-        // (x - mean) / std normalization, and the 0.999-level noise
-        // mix. (1, C, 1, H_l, W_l) -> (rows_per_frame, patch_dim).
+    //    noise, both patchified; the generated audio noise, with the
+    //    ref2va reference soundtracks encoded and prepended.
+    auto rows = computation_.scope([this, options, &vae_mean, &vae_std, &audio_mean, &audio_std, C, T_l, H_l, W_l, N_a, A_c, ref2va, ref_visual_geometries, ref_audio_waveforms, num_condition_video_rows, num_generated_video_rows, num_video_rows, num_audio_rows, patch_t, ps, patch_dim](Scope scope) -> std::vector<Tensor> {
+        // Condition rows: the fl2va keyframes or the ref2va image /
+        // video references (packed order). The reference's
+        // encode_vae_condition recipe, minus the VAE encoding itself
+        // (the caller passes the sampled posterior): the float16
+        // round trip of the sampled latent, the (x - mean) / std
+        // normalization, and the 0.999-level noise mix.
+        // (1, C, T_k, H_k, W_k) -> (T_k * rows_per_frame, patch_dim).
         std::vector<Tensor> video_parts;
         for (size_t k = 0; k < options.condition_latents.size(); ++k) {
-            // cond: (C, 1, H_l, W_l) - the keyframe's posterior
+            int64_t T_k, H_k, W_k;
+            if (ref2va) {
+                const auto& g = ref_visual_geometries[k];
+                T_k = g[0];
+                H_k = g[1];
+                W_k = g[2];
+            } else {
+                T_k = 1;
+                H_k = H_l;
+                W_k = W_l;
+            }
+            // cond: (C, T_k, H_k, W_k) - the reference's posterior
             // sample, fp32, unnormalized.
             auto cond = *options.condition_latents[k];
+            if (cond.shape()[0] != C || cond.shape()[1] != T_k || cond.shape()[2] != H_k || cond.shape()[3] != W_k)
+                throw std::runtime_error(
+                    "MiniMaxH3Pipeline: the " + std::to_string(k) + "-th condition latent does not match its reference's geometry");
             // The reference rounds the sampled latent to float16
             // (~11 bits of every conditioning latent) before
             // normalizing: the cast pair is that round trip.
@@ -1052,10 +1926,10 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
             auto cond_fp = Tensor(scope.runtime().cast(*cond_round, cond.dtype()), cond.shape());
             // (x - mean) / std; vae_mean / vae_std are (C, 1, 1, 1).
             auto cond_norm = (cond_fp - *vae_mean) / *vae_std;
-            // Mix the keyframe's noise in at the 0.999 level.
+            // Mix the reference's noise in at the 0.999 level.
             auto noised = scheduler_.scale_noise(scope, cond_norm, keyframe_noise_aug, *options.condition_noise[k]);
-            // Patchify: (C, 1, H_l, W_l) -> (rows_per_frame, patch_dim).
-            auto packed = patchify_video_rows(noised, C, 1 / patch_t, H_l / ps, W_l / ps, patch_t, ps);
+            // Patchify: (C, T_k, H_k, W_k) -> (T_k * rows_per_frame, patch_dim).
+            auto packed = patchify_video_rows(noised, C, T_k / patch_t, H_k / ps, W_k / ps, patch_t, ps);
             video_parts.push_back(packed.reshape({1, (int64_t)packed.shape()[0], patch_dim}));
         }
 
@@ -1089,11 +1963,11 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
             video = Tensor::cat(all, 1);
         }
 
-        // Audio rows: (2, A_c, N_a) -> (1, 2 * N_a, A_c).
+        // Generated audio rows: (2, A_c, N_a) -> (1, 2 * N_a, A_c).
         Tensor audio;
         if (options.audio_latents) {
             auto a = (**options.audio_latents).permute({0, 2, 1}).contiguous();
-            audio = a.reshape({num_audio_rows, A_c}).reshape({1, num_audio_rows, A_c});
+            audio = a.reshape({2 * N_a, A_c}).reshape({1, 2 * N_a, A_c});
         } else {
             auto a = scope.context().create<float>({2, A_c, N_a}, [A_c, N_a](std::mt19937& rng) {
                 std::vector<float> noise(2 * (size_t)A_c * (size_t)N_a);
@@ -1103,31 +1977,54 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
                 return noise;
             });
             auto r = a.permute({0, 2, 1}).contiguous();
-            audio = r.reshape({num_audio_rows, A_c}).reshape({1, num_audio_rows, A_c});
+            audio = r.reshape({2 * N_a, A_c}).reshape({1, 2 * N_a, A_c});
+        }
+
+        // The ref2va reference audio rows (packed order of the audio-
+        // bearing references): the audio VAE's encode of the normalized
+        // soundtrack - the posterior mode, never sampled - normalized.
+        // They ride through the loop clean at the reference audio
+        // timestep (the loop never writes the reference rows).
+        if (ref2va && !ref_audio_waveforms.empty()) {
+            std::vector<Tensor> audio_parts;
+            for (size_t k = 0; k < ref_audio_waveforms.size(); ++k) {
+                const auto& waveform = ref_audio_waveforms[k];
+                const int64_t L = (int64_t)waveform.size() / 2;
+                auto wave = scope.context().create<float>({2, L}, [waveform](std::mt19937&) {
+                    return waveform;
+                });
+                audio_parts.push_back(reference_audio_rows(scope, audio_vae_, wave, *audio_mean, *audio_std));
+            }
+            std::vector<Tensor> all = audio_parts;
+            all.push_back(audio);
+            audio = Tensor::cat(all, 1);
         }
 
         return {video, audio};
     });
 
     // 9. Denoise (graph): one transformer forward per step over the
-    //    packed sequence, stepping only the generated video rows down
-    //    the video schedule and the audio rows down the audio one;
-    //    the fl2va condition rows are re-imposed by construction
-    //    (they are only ever re-catted, never written).
-    auto rows_final = rows.fold(n_iter, [this, &prompt_embeds, &position_ids, &token_tags, &video_indices, &audio_indices, &text_indices, plan, video_schedule, audio_schedule, sequence_length, num_condition_video_rows, num_generated_video_rows](Scope scope, size_t& i, std::vector<Tensor> rows) -> std::vector<Tensor> {
+    //    packed sequence (the released transformer for the t2va /
+    //    fl2va requests, transformer_ref for the ref2va ones),
+    //    stepping only the generated video rows down the video
+    //    schedule and the generated audio rows down the audio one;
+    //    the condition rows are re-imposed by construction (they are
+    //    only ever re-catted, never written).
+    auto rows_final = rows.fold(n_iter, [this, &prompt_embeds, &position_ids, &token_tags, &video_indices, &audio_indices, &text_indices, plan, video_schedule, audio_schedule, sequence_length, ref2va, num_condition_video_rows, num_generated_video_rows, num_condition_audio_rows, num_audio_rows](Scope scope, size_t& i, std::vector<Tensor> rows) -> std::vector<Tensor> {
         auto video_rows = rows[0];
         auto audio_rows = rows[1];
 
         // The per-step (timestep, timestep_indices) pair, rewritten on
         // every iteration (i is the repeat scope's iteration clock).
-        auto timestep = scope.context().value<float>({3}, [&i, plan](std::mt19937&) {
+        auto timestep = scope.context().value<float>({4}, [&i, plan](std::mt19937&) {
             return std::vector<float>((*plan)[i].first.begin(), (*plan)[i].first.end());
         });
         auto timestep_indices = scope.context().value<int32_t>({sequence_length}, [&i, plan](std::mt19937&) {
             return (*plan)[i].second;
         });
 
-        auto [video_pred, audio_pred] = transformer_.forward(
+        auto& denoiser = ref2va ? transformer_ref_.value() : transformer_;
+        auto [video_pred, audio_pred] = denoiser.forward(
             scope,
             video_rows,
             audio_rows,
@@ -1169,14 +2066,24 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
         auto video_next = (num_condition_video_rows > 0)
             ? Tensor::cat({video_rows.narrow(1, 0, num_condition_video_rows), generated_next}, 1)
             : generated_next;
-        auto audio_next = audio_scheduler_.step(
+        // The generated audio rows only: the ref2va reference rows
+        // (the first num_condition_audio_rows) are stepped out,
+        // stepped, and re-catted in place, exactly as the video
+        // condition rows are (the reference's
+        // `audio_latents[num_condition_audio_rows:] = step(...)`).
+        auto generated_audio_pred = audio_pred.narrow(1, num_condition_audio_rows, num_audio_rows - num_condition_audio_rows);
+        auto generated_audio_rows = audio_rows.narrow(1, num_condition_audio_rows, num_audio_rows - num_condition_audio_rows);
+        auto generated_audio_next = audio_scheduler_.step(
             scope,
-            audio_pred,
-            audio_rows,
+            generated_audio_pred,
+            generated_audio_rows,
             step_scalar(audio_schedule, 0),
             step_scalar(audio_schedule, 1),
             step_scalar(audio_schedule, 2)
         );
+        auto audio_next = (num_condition_audio_rows > 0)
+            ? Tensor::cat({audio_rows.narrow(1, 0, num_condition_audio_rows), generated_audio_next}, 1)
+            : generated_audio_next;
 
         return {video_next, audio_next};
     });
@@ -1185,7 +2092,7 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
     //     denormalized and VAE-decoded; the fl2va condition rows are
     //     the anchors, not output, and are dropped here. The audio is
     //     denormalized and decoded.
-    return computation_.scope([this, &rows_final, &prompt_embeds, &vae_mean, &vae_std, &pixel_mean, &pixel_std, &audio_mean, &audio_std, C, T_l, H_l, W_l, N_a, A_c, patch_t, ps, num_condition_video_rows, num_generated_video_rows, output_prompt_embeds = options.output_prompt_embeds](Scope scope) -> std::vector<Tensor> {
+    return computation_.scope([this, &rows_final, &prompt_embeds, &vae_mean, &vae_std, &pixel_mean, &pixel_std, &audio_mean, &audio_std, C, T_l, H_l, W_l, N_a, A_c, patch_t, ps, num_condition_video_rows, num_generated_video_rows, num_condition_audio_rows, num_audio_rows, output_prompt_embeds = options.output_prompt_embeds](Scope scope) -> std::vector<Tensor> {
         auto final_rows = *rows_final;
         auto video_rows = final_rows[0];
         auto audio_rows = final_rows[1];
@@ -1199,10 +2106,15 @@ Computation<std::vector<Tensor>> MiniMaxH3Pipeline::operator()(GenerationOptions
         auto video_denorm = video_volume * *vae_std + *vae_mean;
         auto video = (vae_.decode(scope, video_denorm) * *pixel_std + *pixel_mean).clamp(0.0f, 1.0f);
 
-        // Audio: (1, 2 * N_a, A_c) -> (2, A_c, N_a) -> (1, 2,
-        // samples). The decode output length is the VAE's own (the
-        // causal decoder pads past N_a * hop), as in the reference.
-        auto audio_batched = audio_rows.squeeze(0).reshape({2, N_a, A_c}).permute({0, 2, 1}).contiguous();
+        // Audio: the generated rows (the ref2va reference rows are
+        // the anchors, not output, and are dropped here) -
+        // (1, 2 * N_a, A_c) -> (2, A_c, N_a) -> (1, 2, samples). The
+        // decode output length is the VAE's own (the causal decoder
+        // pads past N_a * hop), as in the reference.
+        auto generated_audio_rows = (num_condition_audio_rows > 0)
+            ? audio_rows.narrow(1, num_condition_audio_rows, num_audio_rows - num_condition_audio_rows)
+            : audio_rows;
+        auto audio_batched = generated_audio_rows.squeeze(0).reshape({2, N_a, A_c}).permute({0, 2, 1}).contiguous();
         auto audio_denorm = audio_batched * *audio_std + *audio_mean;
         auto audio = audio_vae_.decode(scope, audio_denorm).reshape({1, 2, -1});
 

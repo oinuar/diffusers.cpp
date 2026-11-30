@@ -393,6 +393,84 @@ MiniMaxH3Transformer3DModel::Config parse_transformer_config(const ArgumentParse
 
     return config;
 }
+// The `ref2va` reference, one JSON object per --reference option
+// (the in-memory values mirroring the reference dataclasses):
+//
+//   {"kind": "image", "image": "<path>"}
+//   {"kind": "video", "frames": ["<path>", ...], "fps": 12.0,
+//    "audio": <a (channels, num_samples) array or a path to a file
+//    holding one>, "sample_rate": 48000}
+//   {"kind": "audio", "audio": <...>, "sample_rate": 48000}
+//
+// "audio" is channel-major over [-1, 1]; "sample_rate" absent or 0
+// means the audio VAE's own rate.
+std::pair<std::vector<float>, int64_t> parse_reference_audio(const nlohmann::json& doc) {
+    nlohmann::json array;
+
+    if (doc.is_string()) {
+        std::ifstream file(doc.get<std::string>());
+        if (!file)
+            throw std::runtime_error("the soundtrack file does not exist");
+        array = nlohmann::json::parse(file);
+    } else {
+        array = doc;
+    }
+
+    if (!array.is_array() || array.empty() || !array[0].is_array())
+        throw std::runtime_error("the soundtrack must be a (channels, num_samples) array");
+
+    const int64_t samples = array[0].size();
+    std::vector<float> waveform;
+
+    for (auto& channel : array) {
+        if (channel.size() != (size_t)samples)
+            throw std::runtime_error("the soundtrack's channels must carry the same sample count");
+        for (auto& sample : channel)
+            waveform.push_back(sample.get<float>());
+    }
+
+    return {waveform, (int64_t)array.size()};
+}
+
+MiniMaxH3Pipeline::Reference parse_reference(const std::string& value) {
+    auto doc = nlohmann::json::parse(value);
+
+    if (!doc.contains("kind"))
+        throw std::runtime_error("--reference: missing 'kind'");
+
+    auto kind = doc.at("kind").get<std::string>();
+
+    if (kind == "image") {
+        return MiniMaxH3Pipeline::ImageReference{Image::from_file(doc.at("image").get<std::string>())};
+    }
+
+    if (kind == "video") {
+        MiniMaxH3Pipeline::VideoReference ref;
+        for (auto& path : doc.at("frames"))
+            ref.frames.push_back(Image::from_file(path.get<std::string>()));
+        ref.fps = doc.value("fps", 24.0);
+        if (doc.contains("audio")) {
+            auto [waveform, channels] = parse_reference_audio(doc.at("audio"));
+            ref.audio = std::move(waveform);
+            ref.audio_channels = channels;
+        }
+        if (doc.contains("sample_rate"))
+            ref.sample_rate = doc.at("sample_rate").get<int64_t>();
+        return ref;
+    }
+
+    if (kind == "audio") {
+        auto [waveform, channels] = parse_reference_audio(doc.at("audio"));
+        MiniMaxH3Pipeline::AudioReference ref;
+        ref.audio = std::move(waveform);
+        ref.audio_channels = channels;
+        ref.sample_rate = doc.value("sample_rate", int64_t(0));
+        return ref;
+    }
+
+    throw std::runtime_error("--reference: unknown kind '" + kind + "'");
+}
+
 
 // The per-parameter dtype options: --dtype-default <dtype> sets the
 // base dtype (float32 by default) and every --param-dtype <pattern>=<dtype>
@@ -2336,6 +2414,23 @@ public:
                 visitor.rethrow();
             }
 
+            // The `ref2va` denoiser's transformer, the released
+            // checkpoint's transformer_ref/ partition: constructed
+            // and loaded only when --transformer_ref is given (a
+            // ref2va request requires it; the t2va / fl2va ones
+            // never touch it).
+            std::optional<MiniMaxH3Transformer3DModel> transformer_ref;
+            if (args_.get_optional<bool>("--transformer_ref")) {
+                auto ref = std::make_unique<MiniMaxH3Transformer3DModel>(transformer_config, dtypes);
+
+                CreateParametersVisitor create_parameters(context, args_, "transformer_ref");
+                RethrowVisitor visitor(create_parameters);
+                ref->accept(visitor);
+                visitor.rethrow();
+
+                transformer_ref = std::move(*ref);
+            }
+
             // Load the tokenizer.
             auto tokenizer = Qwen2TokenizerFast::from_pretrained(args_.get_one<std::string>("--tokenizer_dir"));
 
@@ -2362,6 +2457,12 @@ public:
             options.condition_noise = args_.get_many<Computation<Tensor>>("--condition_noise", {computation});
             options.output_prompt_embeds = args_.get_optional<bool>("--output_prompt_embeds").value_or(false);
 
+            // The `ref2va` references (optional; the t2va / fl2va
+            // requests carry none), the in-memory values the
+            // reference dataclasses hold.
+            for (auto& reference : args_.get_many<std::string>("--reference"))
+                options.references.push_back(parse_reference(reference));
+
 
             // The construction parameters (the released defaults unless
             // overridden).
@@ -2371,6 +2472,8 @@ public:
             auto fps = args_.get_optional<float>("--fps").value_or(24.0f);
             auto min_duration = args_.get_optional<float>("--min_duration").value_or(5.0f);
             auto max_duration = args_.get_optional<float>("--max_duration").value_or(15.0f);
+            auto reference_image_short_edge = args_.get_optional<int64_t>("--reference_image_short_edge").value_or(2048);
+            auto video_sample_fps = args_.get_optional<float>("--video_sample_fps").value_or(2.0f);
 
             // Create the pipeline and run it.
             MiniMaxH3Pipeline pipeline(
@@ -2389,7 +2492,10 @@ public:
                 fps,
                 min_duration,
                 max_duration,
-                image_processor_config
+                image_processor_config,
+                std::move(transformer_ref),
+                reference_image_short_edge,
+                video_sample_fps
             );
 
             auto result = pipeline(std::move(options));
@@ -2676,9 +2782,10 @@ public:
                     auto cond_fp = Tensor(scope.runtime().cast(*cond_round, cond.dtype()), cond.shape());
                     auto cond_norm = (cond_fp - vae_mean) / vae_std;
                     auto noised = scheduler.scale_noise(scope, cond_norm, MiniMaxH3Pipeline::keyframe_noise_aug, *condition_noise[k]);
+                    auto T_k = cond.shape()[1];
                     auto H_l = cond.shape()[2];
                     auto W_l = cond.shape()[3];
-                    parts.push_back(MiniMaxH3Pipeline::patchify_video_rows(noised, C, 1 / patch_t, H_l / ps, W_l / ps, patch_t, ps));
+                    parts.push_back(MiniMaxH3Pipeline::patchify_video_rows(noised, C, T_k / patch_t, H_l / ps, W_l / ps, patch_t, ps));
                 }
 
                 return {Tensor::cat(parts, 0)};
@@ -2759,6 +2866,406 @@ public:
                         out.push_back(grid[1]);
                         out.push_back(grid[2]);
                     }
+                    return out;
+                }));
+                return tensors;
+            });
+
+            return result;
+        }
+
+
+        if (args_.get(0) == "MiniMaxH3Pipeline_normalize_video_condition") {
+            Computation<void> computation({&context});
+
+            std::vector<Image> frames;
+            for (auto& path : args_.get_many<std::string>("--frame"))
+                frames.push_back(Image::from_file(path));
+            auto fps = args_.get_one<double>("--fps");
+            auto num_frames = args_.get_one<int64_t>("--num_frames");
+            auto canvas_multiple = args_.get_optional<int64_t>("--canvas_multiple").value_or(32);
+            auto canvas_short_edge = args_.get_optional<int64_t>("--canvas_short_edge").value_or(768);
+            auto canvas_max_pixels = args_.get_optional<int64_t>("--canvas_max_pixels").value_or(768 * 1344);
+            auto target_fps = args_.get_optional<double>("--target_fps").value_or(24.0);
+
+            // Host side: the reference's _normalize_video_condition
+            // (the 24 fps frame resample, the truncation, the
+            // canvas): the normalized frames out, uint8 pixels as
+            // floats (exact).
+            auto normalized = MiniMaxH3Pipeline::normalize_video_condition(
+                frames, fps, num_frames, canvas_multiple, canvas_short_edge, canvas_max_pixels, target_fps);
+
+            const int64_t height = (int64_t)normalized[0].height();
+            const int64_t width = (int64_t)normalized[0].width();
+            auto pixels = computation.state({(int64_t)normalized.size(), height, width, 3}, [normalized, height, width](std::mt19937&) {
+                std::vector<float> out;
+                out.reserve(normalized.size() * (size_t)height * (size_t)width * 3);
+                for (auto& frame : normalized)
+                    for (auto p : frame.pixels())
+                        out.push_back((float)p);
+                return out;
+            });
+
+            return Computation<Tensor>::all(pixels);
+        }
+
+        if (args_.get(0) == "MiniMaxH3Pipeline_normalize_soundtrack") {
+            Computation<void> computation({&context});
+
+            // The soundtrack, channel-major over [-1, 1]: the same
+            // JSON-or-file form the --reference option carries.
+            auto [waveform, channels] = parse_reference_audio(nlohmann::json(args_.get_one<std::string>("--audio")));
+            auto sample_rate = args_.get_one<int64_t>("--sample_rate");
+            auto target_sample_rate = args_.get_one<int64_t>("--target_sample_rate");
+            auto max_duration = args_.get_one<double>("--max_duration");
+
+            // Host side: the reference's _normalize_audio_condition
+            // (the max_duration truncation at the own rate, the mono
+            // upmix, the torchaudio Resample to the target rate).
+            auto normalized = MiniMaxH3Pipeline::normalize_audio_condition(waveform, channels, sample_rate, target_sample_rate, max_duration);
+
+            const int64_t num_samples = (int64_t)normalized.size() / 2;
+            auto out = computation.state({2, num_samples}, [normalized](std::mt19937&) { return normalized; });
+
+            return Computation<Tensor>::all(out);
+        }
+
+        if (args_.get(0) == "MiniMaxH3Pipeline_reference_audio_rows") {
+            Computation<void> computation({&context});
+
+            // The audio VAE (its encode is the reference's
+            // reference-audio path), configured and loaded like the
+            // pipeline command's.
+            auto audio_vae_config = parse_audio_vae_config(args_);
+            auto audio_vae = std::make_shared<AutoencoderKLMiniMaxH3Audio>(audio_vae_config);
+
+            {
+                CreateParametersVisitor create_parameters(context, args_, "audio_vae");
+                RethrowVisitor visitor(create_parameters);
+                audio_vae->accept(visitor);
+                visitor.rethrow();
+            }
+
+            auto [waveform, channels] = parse_reference_audio(nlohmann::json(args_.get_one<std::string>("--audio")));
+            if (channels != 2)
+                throw std::runtime_error("MiniMaxH3Pipeline_reference_audio_rows: --audio must be the normalized (2, L) soundtrack");
+
+            const int64_t num_samples = (int64_t)waveform.size() / 2;
+            const int64_t A_c = audio_vae_config.latent_channels;
+
+            auto result = computation.scope([audio_vae, waveform, num_samples, A_c](Scope scope) -> std::vector<Tensor> {
+                auto wave = scope.context().create<float>({2, num_samples}, [waveform](std::mt19937&) { return waveform; });
+
+                auto mean = scope.context().create<float>({A_c, 1}, [mean = audio_vae->config().latents_mean, A_c](std::mt19937&) {
+                    std::vector<float> out((size_t)A_c);
+                    for (int64_t c = 0; c < A_c; ++c)
+                        out[(size_t)c] = c < (int64_t)mean.size() ? mean[(size_t)c] : 0.0f;
+                    return out;
+                });
+                auto stds = scope.context().create<float>({A_c, 1}, [stds = audio_vae->config().latents_std, A_c](std::mt19937&) {
+                    std::vector<float> out((size_t)A_c);
+                    for (int64_t c = 0; c < A_c; ++c)
+                        out[(size_t)c] = c < (int64_t)stds.size() ? stds[(size_t)c] : 1.0f;
+                    return out;
+                });
+
+                return {MiniMaxH3Pipeline::reference_audio_rows(scope, *audio_vae, wave, mean, stds)};
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "MiniMaxH3Pipeline_video_reference_latent_frames") {
+            Computation<void> computation({&context});
+
+            auto num_frames = args_.get_one<int64_t>("--num_frames");
+            auto frames_per_chunk = args_.get_one<int64_t>("--frames_per_chunk");
+            auto latents_per_chunk = args_.get_one<int64_t>("--latents_per_chunk");
+            auto token_drop = args_.get_one<int64_t>("--token_drop");
+
+            const int64_t out =
+                MiniMaxH3Pipeline::video_reference_latent_frames(num_frames, frames_per_chunk, latents_per_chunk, token_drop);
+
+            auto result = computation.scope([out](Scope scope) -> std::vector<Tensor> {
+                return {scope.context().create<int64_t>({1}, [out](std::mt19937&) { return std::vector<int64_t>({out}); })};
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "MiniMaxH3Pipeline_audio_condition_rows") {
+            Computation<void> computation({&context});
+
+            auto num_samples = args_.get_one<int64_t>("--num_samples");
+            auto hop_length = args_.get_one<int64_t>("--hop_length");
+
+            const int64_t out = 2 * ((num_samples + hop_length - 1) / hop_length);
+
+            auto result = computation.scope([out](Scope scope) -> std::vector<Tensor> {
+                return {scope.context().create<int64_t>({1}, [out](std::mt19937&) { return std::vector<int64_t>({out}); })};
+            });
+
+            return result;
+        }
+
+        if (args_.get(0) == "MiniMaxH3Pipeline_build_ref2va_layout") {
+            Computation<void> computation({&context});
+
+            auto num_text_tokens = args_.get_one<int64_t>("--num_text_tokens");
+            auto num_latent_frames = args_.get_one<int64_t>("--num_latent_frames");
+            auto latent_height = args_.get_one<int64_t>("--latent_height");
+            auto latent_width = args_.get_one<int64_t>("--latent_width");
+            auto num_audio_latents = args_.get_one<int64_t>("--num_audio_latents");
+            auto patch_size = std::array<int64_t, 3>{
+                args_.get_one<int64_t>("--patch_t"),
+                args_.get_one<int64_t>("--patch_h"),
+                args_.get_one<int64_t>("--patch_w")
+            };
+            auto audio_channels = args_.get_optional<int64_t>("--audio_channels").value_or(2);
+            auto text_token_tags = args_.get_many<int32_t>("--text_token_tag");
+
+            // The references' encodings' geometry, one JSON object per
+            // --reference: {"kind": 0 | 1 | 2, "has_audio": false,
+            // "visual": [T_l, H_l, W_l], "audio_rows": n} - the values
+            // the pipeline's setup step computes from the normalized
+            // references.
+            std::vector<MiniMaxH3Pipeline::Ref2VAReferenceGeometry> references;
+            for (auto& value : args_.get_many<std::string>("--reference")) {
+                auto doc = nlohmann::json::parse(value);
+                MiniMaxH3Pipeline::Ref2VAReferenceGeometry ref;
+                ref.kind = doc.at("kind").get<int>();
+                ref.has_audio = doc.value("has_audio", false);
+                auto visual = doc.at("visual").get<std::array<int64_t, 3>>();
+                ref.visual_geometry = visual;
+                ref.audio_rows = doc.value("audio_rows", int64_t(0));
+                references.push_back(ref);
+            }
+
+            // Host side: the reference's build_ref2va_packed_sequence.
+            auto layout = MiniMaxH3Pipeline::build_ref2va_layout(
+                num_text_tokens,
+                text_token_tags,
+                references,
+                num_latent_frames,
+                latent_height,
+                latent_width,
+                num_audio_latents,
+                patch_size,
+                audio_channels,
+                MiniMaxH3Pipeline::audio_tag,
+                MiniMaxH3Pipeline::video_tag
+            );
+
+            // The float64 grid, bit patterns split into 24 / 24 /
+            // 16-bit chunks (the build_layout command's convention).
+            auto position_ids = computation.state({layout.sequence_length, 3, 3}, [layout](std::mt19937&) {
+                std::vector<int64_t> out(layout.position_ids.size() * 3);
+                size_t o = 0;
+                for (double d : layout.position_ids) {
+                    uint64_t bits;
+                    std::memcpy(&bits, &d, sizeof(double));
+                    out[o++] = (int64_t)(bits >> 40);
+                    out[o++] = (int64_t)((bits >> 16) & 0xFFFFFF);
+                    out[o++] = (int64_t)(bits & 0xFFFF);
+                }
+                return out;
+            });
+            auto token_tags = computation.state({layout.sequence_length}, [layout](std::mt19937&) {
+                return std::vector<int32_t>(layout.token_tags.begin(), layout.token_tags.end());
+            });
+            auto video_indices = computation.state({layout.num_video_rows}, [layout](std::mt19937&) {
+                return std::vector<int32_t>(layout.video_indices.begin(), layout.video_indices.end());
+            });
+            auto audio_indices = computation.state({layout.num_audio_rows}, [layout](std::mt19937&) {
+                return std::vector<int32_t>(layout.audio_indices.begin(), layout.audio_indices.end());
+            });
+            auto text_indices = computation.state({layout.num_text_tokens}, [layout](std::mt19937&) {
+                return std::vector<int32_t>(layout.text_indices.begin(), layout.text_indices.end());
+            });
+            auto num_condition_video_rows = computation.state({1}, [layout](std::mt19937&) {
+                return std::vector<int32_t>{(int32_t)layout.num_condition_video_rows};
+            });
+            auto num_condition_audio_rows = computation.state({1}, [layout](std::mt19937&) {
+                return std::vector<int32_t>{(int32_t)layout.num_condition_audio_rows};
+            });
+
+            return Computation<Tensor>::all(
+                position_ids,
+                token_tags,
+                video_indices,
+                audio_indices,
+                text_indices,
+                num_condition_video_rows,
+                num_condition_audio_rows
+            );
+        }
+
+        if (args_.get(0) == "MiniMaxH3Pipeline_build_ref2va_presentation") {
+            Computation<void> computation({&context});
+
+            auto prompt = args_.get_one<std::string>("--prompt");
+            auto tokenizer_dir = args_.get_one<std::string>("--tokenizer_dir");
+            auto config = parse_image_processor_config(args_);
+
+            // The reference's own rates and resolutions (the setup
+            // step's inputs): the aligned target frame count the
+            // videos truncate to, the 24 fps target, the image
+            // short edge, the canvas rule.
+            auto num_frames = args_.get_one<int64_t>("--num_frames");
+            auto fps = args_.get_optional<double>("--fps").value_or(24.0);
+            auto video_sample_fps = args_.get_optional<double>("--video_sample_fps").value_or(2.0);
+            auto reference_image_short_edge = args_.get_optional<int64_t>("--reference_image_short_edge").value_or(2048);
+            auto canvas_multiple = args_.get_optional<int64_t>("--canvas_multiple").value_or(32);
+            auto canvas_short_edge = args_.get_optional<int64_t>("--canvas_short_edge").value_or(768);
+            auto canvas_max_pixels = args_.get_optional<int64_t>("--canvas_max_pixels").value_or(768 * 1344);
+            auto frames_per_chunk = args_.get_one<int64_t>("--frames_per_chunk");
+            auto latents_per_chunk = args_.get_one<int64_t>("--latents_per_chunk");
+            auto token_drop = args_.get_one<int64_t>("--token_drop");
+
+            // Host side: the pipeline's ref2va setup block (normalize
+            // the references onto the pipeline's own rates and
+            // resolutions) plus its text encoder step's vision
+            // preprocessing and presentation, without the encoder
+            // call.
+            std::vector<MiniMaxH3Pipeline::Ref2VAReferenceGeometry> geometries;
+            std::vector<Image> ref_images;
+            std::vector<std::pair<std::vector<Image>, std::vector<double>>> ref_videos;
+
+            for (auto& value : args_.get_many<std::string>("--reference")) {
+                auto reference = parse_reference(value);
+
+                if (auto* image = std::get_if<MiniMaxH3Pipeline::ImageReference>(&reference)) {
+                    auto normalized = MiniMaxH3Pipeline::normalize_image_reference(
+                        image->image, canvas_multiple, reference_image_short_edge);
+                    ref_images.push_back(normalized);
+
+                    MiniMaxH3Pipeline::Ref2VAReferenceGeometry geometry;
+                    geometry.kind = 0;
+                    geometry.has_audio = false;
+                    geometry.visual_geometry = {1, (int64_t)normalized.height() / 8, (int64_t)normalized.width() / 8};
+                    geometry.audio_rows = 0;
+                    geometries.push_back(geometry);
+                } else if (auto* video = std::get_if<MiniMaxH3Pipeline::VideoReference>(&reference)) {
+                    auto frames = MiniMaxH3Pipeline::normalize_video_condition(
+                        video->frames,
+                        video->fps,
+                        num_frames,
+                        canvas_multiple,
+                        canvas_short_edge,
+                        canvas_max_pixels,
+                        fps);
+
+                    auto sampled = MiniMaxH3Pipeline::sample_video_condition_frames(
+                        frames, video->fps, video_sample_fps, config.temporal_patch_size);
+
+                    MiniMaxH3Pipeline::Ref2VAReferenceGeometry geometry;
+                    geometry.kind = 1;
+                    geometry.has_audio = video->audio ? true : false;
+                    geometry.visual_geometry = {
+                        MiniMaxH3Pipeline::video_reference_latent_frames(
+                            (int64_t)frames.size(), frames_per_chunk, latents_per_chunk, token_drop),
+                        (int64_t)frames[0].height() / 8,
+                        (int64_t)frames[0].width() / 8
+                    };
+                    geometry.audio_rows = 0; // the reference's audio rows come from the audio path
+                    geometries.push_back(geometry);
+                    ref_videos.push_back(std::make_pair(std::move(sampled.frames), std::move(sampled.block_timestamps)));
+                } else {
+                    auto* audio = std::get_if<MiniMaxH3Pipeline::AudioReference>(&reference);
+
+                    MiniMaxH3Pipeline::Ref2VAReferenceGeometry geometry;
+                    geometry.kind = 2;
+                    geometry.has_audio = true;
+                    geometry.visual_geometry = {0, 0, 0};
+                    geometry.audio_rows = 0; // the reference's audio rows come from the audio path
+                    geometries.push_back(geometry);
+                    (void)audio;
+                }
+            }
+
+            // The vision inputs, batched per modality like the
+            // reference's _gather_vision_features: the image
+            // references on their own canvases, the sampled video
+            // references one preprocess per video.
+            auto image_vision = Qwen3VLImageProcessor::preprocess_images(ref_images, config);
+            std::vector<int64_t> image_token_counts;
+            for (auto& grid : image_vision.grid_thw)
+                image_token_counts.push_back((grid[0] * grid[1] * grid[2]) / (config.merge_size * config.merge_size));
+
+            std::vector<float> video_pixel_values;
+            std::vector<std::array<int64_t, 3>> video_grid_thw;
+            std::vector<int64_t> video_block_token_counts;
+            std::vector<std::vector<double>> video_block_timestamps;
+            for (auto& [frames, timestamps] : ref_videos) {
+                auto vision = Qwen3VLImageProcessor::preprocess_video(frames, config);
+                video_pixel_values.insert(video_pixel_values.end(), vision.pixel_values.begin(), vision.pixel_values.end());
+                video_grid_thw.push_back(vision.grid_thw[0]);
+                video_block_token_counts.push_back(
+                    (vision.grid_thw[0][1] * vision.grid_thw[0][2]) / (config.merge_size * config.merge_size));
+                video_block_timestamps.push_back(timestamps);
+            }
+
+            const auto tokenizer = Qwen2TokenizerFast::from_pretrained(tokenizer_dir);
+            auto [token_ids, text_token_tags] = MiniMaxH3Pipeline::build_ref2va_presentation(
+                tokenizer,
+                prompt,
+                geometries,
+                image_token_counts,
+                video_block_token_counts,
+                video_block_timestamps,
+                MiniMaxH3Pipeline::text_tag,
+                MiniMaxH3Pipeline::video_tag
+            );
+
+            const int image_pad_id = tokenizer.convert_tokens_to_ids("<|image_pad|>");
+            const int video_pad_id = tokenizer.convert_tokens_to_ids("<|video_pad|>");
+            auto mm_token_type_ids = Qwen3VLImageProcessor::create_mm_token_type_ids(token_ids, image_pad_id, video_pad_id);
+
+            const int64_t dim = 3 * config.temporal_patch_size * config.patch_size * config.patch_size;
+            auto image_pixels = image_vision.pixel_values;
+            auto image_grid = image_vision.grid_thw;
+
+            auto result = computation.scope(
+                [token_ids, text_token_tags, mm_token_type_ids, image_pixels, dim, image_grid, &video_pixel_values, video_grid_thw,
+                 video_block_timestamps](Scope scope) -> std::vector<Tensor> {
+                std::vector<Tensor> tensors;
+                tensors.push_back(scope.context().create<int32_t>({(int64_t)token_ids.size()}, [token_ids](std::mt19937&) { return token_ids; }));
+                tensors.push_back(scope.context().create<int32_t>({(int64_t)text_token_tags.size()}, [text_token_tags](std::mt19937&) { return text_token_tags; }));
+                tensors.push_back(scope.context().create<int32_t>({(int64_t)mm_token_type_ids.size()}, [mm_token_type_ids](std::mt19937&) { return mm_token_type_ids; }));
+                tensors.push_back(scope.context().create<float>({(int64_t)image_pixels.size() / dim, dim}, [image_pixels](std::mt19937&) { return image_pixels; }));
+                tensors.push_back(scope.context().create<int64_t>({(int64_t)image_grid.size(), 3}, [image_grid](std::mt19937&) {
+                    std::vector<int64_t> out;
+                    for (auto& grid : image_grid) {
+                        out.push_back(grid[0]);
+                        out.push_back(grid[1]);
+                        out.push_back(grid[2]);
+                    }
+                    return out;
+                }));
+                tensors.push_back(scope.context().create<float>({(int64_t)video_pixel_values.size() / dim, dim}, [video_pixel_values](std::mt19937&) { return video_pixel_values; }));
+                tensors.push_back(scope.context().create<int64_t>({(int64_t)video_grid_thw.size(), 3}, [video_grid_thw](std::mt19937&) {
+                    std::vector<int64_t> out;
+                    for (auto& grid : video_grid_thw) {
+                        out.push_back(grid[0]);
+                        out.push_back(grid[1]);
+                        out.push_back(grid[2]);
+                    }
+                    return out;
+                }));
+                // The block timestamps are the reference's float64
+                // per-block values, flattened over the videos and
+                // carried as their bit patterns in int64 (exact).
+                int64_t num_block_timestamps = 0;
+                for (auto& timestamps : video_block_timestamps)
+                    num_block_timestamps += (int64_t)timestamps.size();
+                tensors.push_back(scope.context().create<int64_t>({num_block_timestamps}, [video_block_timestamps](std::mt19937&) {
+                    std::vector<int64_t> out;
+                    for (auto& timestamps : video_block_timestamps)
+                        for (double timestamp : timestamps) {
+                            uint64_t bits;
+                            std::memcpy(&bits, &timestamp, sizeof(double));
+                            out.push_back((int64_t)bits);
+                        }
                     return out;
                 }));
                 return tensors;
